@@ -62,10 +62,11 @@ or you can use a tool like Pocket Updater.
 A second controller can be used for two players with the Pocket docked.
 
 The Pocket's own menu has the usual **Display Mode** and **Controls** entries,
-and opening it pauses the game. Under **Core Settings** there are three
+and opening it pauses the game. Under **Core Settings** there are four
 options:
 
 - **Test Mode** – the arcade cabinet's operator menu
+- **Underscan (Docked)** – adds a thin black border so that when outputting on a CRT with overscan (using Analogue DAC and Dock) the HUD is contained within screen's edges. Off by default.
 - **Reset Game**
 - **Diagnostic overlay** – probably best to ignore this
 
