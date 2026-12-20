@@ -185,6 +185,15 @@ int main(int argc, char** argv) {
         fclose(f);
     }
     rom.resize(64u << 20, 0);
+    // A file with "L2" at 0x108000 holds the graphics EPROMs interleaved; the
+    // shell's loader (pocket_rom_loader.sv, sim/loader) puts them in fetch
+    // lines and clears the mark. The same here: {t, h, r, p} -> {t, r, h, p}.
+    if (rom[0x108000] == 'L' && rom[0x108001] == '2') {
+        rom[0x108000] = rom[0x108001] = 0;
+        std::vector<uint8_t> g(rom.begin() + 0x300000, rom.begin() + 0x500000);
+        for (uint32_t a = 0; a < g.size(); a++)
+            rom[0x300000 + ((a & ~0x7fu) | ((a >> 2 & 15) << 3) | ((a >> 6 & 1) << 2) | (a & 3))] = g[a];
+    }
     auto rom_word = [&](uint32_t w) -> uint16_t {
         return (uint16_t)rom[2 * w] | ((uint16_t)rom[2 * w + 1] << 8);
     };

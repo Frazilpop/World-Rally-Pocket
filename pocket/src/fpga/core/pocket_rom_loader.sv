@@ -2,7 +2,22 @@
 // World Rally for Analogue Pocket — APF data slot -> SDRAM, and `rom_loaded`
 //
 // The .rom image is loaded by APF at bridge address 0, four bytes per bridge
-// write, on clk_74a. Byte n of the file goes to SDRAM byte n, so SDRAM word w = {byte 2w+1, byte 2w}.
+// write, on clk_74a. Byte n of the file goes to SDRAM byte n, so SDRAM word w = {byte 2w+1, byte 2w},
+// but for the graphics.
+//
+// THE GRAPHICS ARE PUT IN FETCH-LINE ORDER HERE
+//
+// The file holds the four graphics EPROMs interleaved byte by byte, which is
+// what an MRA can describe: byte {t, h, r[3:0], p[1:0]} of the slot is tile
+// t, half h, row r, plane p. The board reads a tile row as one 64-bit line,
+// {t, r[3:0], h, p[1:0]}. Both keep a tile in the same 64 words, so a word
+// moves only within them: h goes from bit 5 of the word address to bit 1.
+//
+// Files made for 1.0.x have the slot in fetch lines already and must go on
+// loading. A file in the new order says so with MARK at MARK_W, in a gap
+// the old ones leave zero, and the word arrives before the graphics. It is
+// looked at on every load, so an old file after a new one is read as old. It
+// goes to SDRAM as zero: both files of a set leave the same SDRAM.
 //
 // THREE STAGES, EACH FOR ONE REASON
 //
@@ -42,7 +57,12 @@
 
 module pocket_rom_loader #(
     parameter int unsigned SDR_AW = 25,
-    parameter int unsigned QUIET  = 1024
+    parameter int unsigned QUIET  = 1024,
+    // tools/pocket/build_rom.py's, as SDRAM word addresses
+    parameter logic [27:1] MARK_W = 27'h084000,     // byte 0x108000
+    parameter logic [15:0] MARK   = 16'h324C,       // "L2"
+    parameter logic [27:1] GFX_W  = 27'h180000,     // byte 0x300000, 2 MB
+    parameter logic [27:1] GFX_E  = 27'h280000
 )(
     input  wire              clk_74a,
     input  wire              bridge_wr,
@@ -105,14 +125,25 @@ module pocket_rom_loader #(
     // Byte addresses beyond the SDRAM are dropped rather than wrapped.
     wire in_range = (ld_addr[27:SDR_AW+1] == '0);
 
+    // The word as SDRAM is to have it (the top of the file says why).
+    reg         planar;                          // this file has the mark
+    wire        at_mark = ld_addr[27:1] == MARK_W;
+    wire        marked  = at_mark && ld_data == MARK;
+    wire        in_gfx  = ld_addr[27:1] >= GFX_W && ld_addr[27:1] < GFX_E;
+    wire [5:0]  lo      = ld_addr[6:1];
+    wire [5:0]  lo_line = {lo[4:1], lo[5], lo[0]};   // {h, r, p1} -> {r, h, p1}
+    wire [SDR_AW:1] to_addr = {ld_addr[SDR_AW:7], (planar && in_gfx) ? lo_line : lo};
+
     always @(posedge clk) begin
         if (rst) begin
             wp       <= '0;
             overflow <= 1'b0;
+            planar   <= 1'b0;
         end else if (ld_wr && in_range) begin
+            if (at_mark) planar <= marked;
             if (f_full) overflow <= 1'b1;
             else begin
-                fifo[wp[2:0]] <= {ld_addr[SDR_AW:1], ld_data};
+                fifo[wp[2:0]] <= {to_addr, marked ? 16'd0 : ld_data};
                 wp <= wp + 4'd1;
             end
         end

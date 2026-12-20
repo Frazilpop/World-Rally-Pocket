@@ -1,0 +1,22 @@
+<misterromdescription>
+	<name>World Rally Championship (America, version 1.0, checksum 2CC1)</name>
+	<setname>wrallyat</setname>
+	<year>1993</year>
+	<manufacturer>Gaelco (Atari license)</manufacturer>
+	<mameversion>0289</mameversion>
+	<!-- wrallyat.rom, 0x500000 bytes; the md5 is the finished file's -->
+	<rom index="0" zip="wrally.zip" md5="a9341af3adafdd389a6d6ec583e10e5e">
+		<interleave output="16">
+			<part name="rally.c23" crc="366595ad" map="01"/>
+			<part name="rally.c22" crc="0ad4ec6f" map="10"/>
+		</interleave>
+		<part name="wrdallas.bin" crc="547d1768"/>
+		<part>4C 32</part>
+		<part repeat="0xf7ffe">00</part>
+		<part name="sound c-1.c1" crc="2d69c9b8"/>
+		<interleave output="32">
+			<part name="rally h-12.h12" crc="3353dc00" map="0021"/>
+			<part name="rally h-8.h8" crc="58dcd024" map="2100"/>
+		</interleave>
+	</rom>
+</misterromdescription>

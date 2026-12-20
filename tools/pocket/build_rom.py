@@ -10,18 +10,27 @@
 THE CONTRACT is the SDRAM layout in LAYOUT below. One file per set,
 0x500000 bytes (5 MB), every part at its fixed base, every gap zero. The
 Pocket loads the file at bridge address 0 and the shell writes byte n to
-SDRAM byte n; SDRAM word w is {byte[2w+1], byte[2w]}.
+SDRAM byte n, the graphics apart; SDRAM word w is {byte[2w+1], byte[2w]}.
 
   maincpu  0x000000  0x100000  68000 program, MAME's region as it is: byte 0
                                is the high byte of the first word
   ds5002   0x100000  0x008000  the DS5002FP's SRAM image (its program, and
                                its MOVX data 0x10000-0x17fff), as MAME's
                                gaelco_ds5002fp:sram region
+  mark     0x108000  0x000002  "L2": the gfx slot is in the order below. The
+                               core clears it, so SDRAM has zero here
   oki      0x200000  0x100000  the M6295's 1 MB of ADPCM, MAME's region as it
                                is (0x00000-0x2ffff fixed, 0x30000-0x3ffff a
                                64 KB bank of the whole)
-  gfx      0x300000  0x200000  MAME's 2 MB gfx region rewritten as 64-bit
-                               fetch lines, below
+  gfx      0x300000  0x200000  the four graphics EPROMs interleaved byte by
+                               byte: byte 4k + p is byte k of plane p's
+
+THE GRAPHICS IN THE FILE are in an order an MRA can describe, so an updater
+can build the file from the zips as this script does. The core's loader
+puts them in fetch lines on their way into SDRAM (pocket_rom_loader.sv).
+Files made for 1.0.x have no mark and hold the fetch lines themselves; the
+core loads those as they are, and sdram() below gives what SDRAM holds from
+either.
 
 FETCH LINES. MAME's gfx region (wrally_tilelayout16) holds 16,384 tiles of
 16 x 16 at 4 bpp. Tile t, row r, half h (h = 0 the left 8 pixels, 1 the
@@ -33,7 +42,8 @@ right) has one byte per plane, MSB the leftmost pixel:
     plane 3 (pen bit 3)  gfx[0x100000 + t*64 + 32*h + 2*r + 1]
 
 (the EPROMs: plane 0 is i13, 1 i11, 2 i09, 3 i07, at chip byte t*32 + 16*h
-+ r). The image keeps one 8-byte line per tile row, line L = t*16 + r:
++ r, so the file has them at 0x300000 + 128*t + 64*h + 4*r + p). SDRAM keeps
+one 8-byte line per tile row, line L = t*16 + r:
 
     SDRAM byte 0x300000 + 8*L + 4*h + p  =  plane p of half h
 
@@ -73,7 +83,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 
 # --------------------------------------------------------------------- layout
-# (region, base, slot size). gfx's slot holds the fetch lines, not the region.
+# (region, base, slot size). gfx's slot holds the EPROMs interleaved, not the
+# region; once loaded, its fetch lines.
 LAYOUT = [
     ("maincpu", 0x000000, 0x100000),
     ("ds5002",  0x100000, 0x008000),
@@ -81,6 +92,8 @@ LAYOUT = [
     ("gfx",     0x300000, 0x200000),
 ]
 IMAGE_SIZE = 0x500000
+MARK_AT = 0x108000            # pocket_rom_loader.sv's MARK_W and MARK
+MARK = b"L2"
 GFX_SIZE = 0x200000           # MAME's region
 HALF = 0x100000               # planes 2 and 3 are in the second half
 TILES = 0x4000
@@ -120,6 +133,11 @@ OKI_EPROM = (0x100000, [
     L("worldr14.c01", 0xe931c2ee, "ea1cf8ad52713e5136a370e289567eea9e6403d6", 0x000000, 0x080000),
     L("worldr15.c03", 0x11f0fe2c, "96c2a04874fa036576b7cfc5559bb0e33582ffd2", 0x080000, 0x080000),
 ])
+# wrallya's own names for the same chips
+GFX_EPROM_A = (GFX_SIZE, [(k, n, *rest) for n, (k, _, *rest) in zip(
+    ("rally i13.i13", "rally i11.i11", "rally i9.i9", "rally i7.i7"), GFX_EPROM[1])])
+OKI_EPROM_A = (0x100000, [(k, n, *rest) for n, (k, _, *rest) in zip(
+    ("rally c1.c1", "rally c3.c3"), OKI_EPROM[1])])
 # "Same data, different layout" / "Same data in a single ROM" (MAME)
 GFX_MASK = (GFX_SIZE, [
     L("rally h-12.h12", 0x3353dc00, "db3b1686751dcaa231d66c08b5be81fcfe299ad9", 0x000000, 0x100000),
@@ -130,11 +148,13 @@ OKI_MASK = (0x100000, [
 ])
 
 
-def _set(parent, even, odd, mask=False):
+EPROM, EPROM_A, MASK = (OKI_EPROM, GFX_EPROM), (OKI_EPROM_A, GFX_EPROM_A), (OKI_MASK, GFX_MASK)
+
+
+def _set(parent, even, odd, chips=EPROM):
     return {"parent": parent, "regions": {
         "maincpu": _program(even, odd), "ds5002": SRAM,
-        "oki": OKI_MASK if mask else OKI_EPROM,
-        "gfx": GFX_MASK if mask else GFX_EPROM}}
+        "oki": chips[0], "gfx": chips[1]}}
 
 
 SETS = {
@@ -145,11 +165,11 @@ SETS = {
     # checksum E586, 25 Jun 1993, marked "Japan"
     "wrallya": _set("wrally",
         ("rally c23.c23", 0xfbd57c94, "05036f076e6d8e765c04515e9d822c6006c1a378"),
-        ("rally c22.c22", 0xdb73e0af, "6c1a6ee3d5dda76c3491159087ab9f7d49fa7dad")),
+        ("rally c22.c22", 0xdb73e0af, "6c1a6ee3d5dda76c3491159087ab9f7d49fa7dad"), EPROM_A),
     # checksum 8AA2, mask ROMs, the extra censorship
     "wrallyb": _set("wrally",
         ("rally_c23.c23", 0xddd6f833, "f12f82c412fa93f46020d50c2620974ae2fb502b"),
-        ("rally_c22.c22", 0x59a0d35c, "7c6f376a53c1e6d793cbfb16861ee3298ee013a1"), mask=True),
+        ("rally_c22.c22", 0x59a0d35c, "7c6f376a53c1e6d793cbfb16861ee3298ee013a1"), MASK),
     # checksum 3873, 06 Apr 1993: "Power Failure"
     "wrallyc": _set("wrally",
         ("c23.bin", 0x8b7d93c3, "ce4163eebc5d4a0c1266d650523b1ffc702d1b87"),
@@ -169,11 +189,11 @@ SETS = {
     # checksum 2CC1, Atari licence, Americas; mask ROMs
     "wrallyat": _set("wrally",
         ("rally.c23", 0x366595ad, "e16341ed9eacf9b729c28184268150ea9b62f185"),
-        ("rally.c22", 0x0ad4ec6f, "991557cf25fe960b1c586e990e6019befe5a11d0"), mask=True),
+        ("rally.c22", 0x0ad4ec6f, "991557cf25fe960b1c586e990e6019befe5a11d0"), MASK),
     # checksum 75A5, 16 Jun 1993, Atari licence; mask ROMs
     "wrallyata": _set("wrally",
         ("rally_c23.c23", 0x291b3995, "92f9a84e3d3de762d0127e56590b8fd0a6e6a0eb"),
-        ("rally_c22.c22", 0x25f0ee88, "60af7d7b7fb67fba0ed22d192e3369ea6afaf58a"), mask=True),
+        ("rally_c22.c22", 0x25f0ee88, "60af7d7b7fb67fba0ed22d192e3369ea6afaf58a"), MASK),
 }
 REGION_ORDER = ["maincpu", "ds5002", "oki", "gfx"]
 # MAME's tag for each region, for the region dump and verify_rom.py.
@@ -312,9 +332,45 @@ def gfx_from_lines(lines):
     return bytes(gfx)
 
 
+def gfx_planes(gfx):
+    """The 2 MB gfx region as the file has it: byte 4k + p is plane p's byte k."""
+    if len(gfx) != GFX_SIZE:
+        raise SystemExit(f"gfx is {len(gfx):#x}, expected {GFX_SIZE:#x}")
+    out = bytearray(GFX_SIZE)
+    for p in range(4):
+        half = gfx[HALF:] if p >= 2 else gfx[:HALF]
+        out[p::4] = half[p & 1::2]
+    return bytes(out)
+
+
+def gfx_from_planes(slot):
+    """The inverse of gfx_planes."""
+    gfx = bytearray(GFX_SIZE)
+    for p in range(4):
+        at = (HALF if p >= 2 else 0) + (p & 1)
+        gfx[at:at + HALF - (p & 1):2] = slot[p::4]
+    return bytes(gfx)
+
+
+def is_marked(img):
+    """Is this a file with its graphics as gfx_planes has them (not 1.0.x's)?"""
+    return img[MARK_AT:MARK_AT + len(MARK)] == MARK
+
+
+def sdram(img):
+    """What the core's SDRAM holds once this file is loaded, old or new."""
+    if not is_marked(img):
+        return bytes(img)
+    out, base = bytearray(img), dict((r, b) for r, b, _ in LAYOUT)["gfx"]
+    out[MARK_AT:MARK_AT + len(MARK)] = bytes(len(MARK))
+    out[base:base + GFX_SIZE] = gfx_lines(gfx_from_planes(img[base:base + GFX_SIZE]))
+    return bytes(out)
+
+
 def build_image(regions):
     img = bytearray(IMAGE_SIZE)
-    parts = dict(regions, gfx=gfx_lines(regions["gfx"]))
+    img[MARK_AT:MARK_AT + len(MARK)] = MARK
+    parts = dict(regions, gfx=gfx_planes(regions["gfx"]))
     for rname, base, slot in LAYOUT:
         data = parts[rname]
         if len(data) > slot:

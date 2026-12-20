@@ -10,7 +10,8 @@ harness's race frames line by line.
     render_dump.py --run SIMDIR N WLOG SET.rom OUT.ppm [--pixel X,Y]
 
 DUMPDIR holds vram.bin, palette.bin, spriteram.bin and vregs.bin; SET.rom
-is tools/pocket/build_rom.py's image (its gfx fetch lines are the tiles).
+is tools/pocket/build_rom.py's image (its gfx fetch lines, as the core's
+SDRAM has them, are the tiles).
 Without --board the result should be the dump's screen.png, pixel for
 pixel: the renderer below is MAME's. MAME's mix_sprites stops a pixel short
 of the right and bottom edges (its loops run to cliprect.right() and
@@ -30,8 +31,13 @@ dump at IRQ N the MAME way (DUMPDIR mode, the --mem-dump files under
 MAME's names) gives MAME's picture N, and the two together tell those
 pixels from any the board gets wrong.
 """
+import os
 import struct
 import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import build_rom  # noqa: E402  (the module beside this file)
 
 W, H = 368, 232
 X0, Y0 = 8, 16                 # MAME's visible area: x 8-375, y 16-247
@@ -214,7 +220,7 @@ def main(argv):
         dd, rom_path, out = args[:3]
         d = {"vram": words(f"{dd}/vram.bin"), "pal": words(f"{dd}/palette.bin"),
              "spr": words(f"{dd}/spriteram.bin"), "vregs": words(f"{dd}/vregs.bin")}
-    rom = open(rom_path, "rb").read()
+    rom = build_rom.sdram(open(rom_path, "rb").read())
     img, log = render(d, rom, run or "--board" in argv, watch, writes)
     with open(out, "wb") as f:
         f.write(b"P6\n%d %d\n255\n" % (W, H) + img)

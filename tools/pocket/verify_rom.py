@@ -7,7 +7,9 @@
 
 For each set: runs MAME with tools/mame_wrally_regions.lua (dumps into
 build/mame/regions/<set>/, skipped with --no-mame if they are already there),
-then compares every slot of the .rom image with MAME's region:
+then works out what the core's SDRAM holds once the .rom is loaded
+(build_rom.sdram: the graphics put in fetch lines and the mark cleared, or a
+file made for 1.0.x as it is) and compares every slot with MAME's region:
 
   * maincpu, ds5002, oki — the slice [base, base + MAME's region size) must
     equal MAME's region exactly, and the rest of the slot must be zero.
@@ -134,6 +136,9 @@ def verify(setname, romdir, dumpdir):
     if len(img) != build_rom.IMAGE_SIZE:
         return False, [f"  image is {len(img):#x} bytes, expected {build_rom.IMAGE_SIZE:#x}"]
     ok = True
+    lines.append("  graphics in the file: " + ("EPROMs interleaved, marked" if build_rom.is_marked(img)
+                                                else "fetch lines (made for 1.0.x)"))
+    img = build_rom.sdram(img)
     covered = bytearray(len(img))
     for rname, base, slot in build_rom.LAYOUT:
         covered[base:base + slot] = b"\1" * slot
@@ -183,7 +188,7 @@ def main():
         print("\n".join(lines))
         all_ok &= ok
     if len(sets) > 1:
-        imgs = {s: open(os.path.join(a.romdir, f"{s}.rom"), "rb").read() for s in sets}
+        imgs = {s: build_rom.sdram(open(os.path.join(a.romdir, f"{s}.rom"), "rb").read()) for s in sets}
         for rname, base, slot in build_rom.LAYOUT:
             if rname == "maincpu":
                 continue

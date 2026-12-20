@@ -1,0 +1,22 @@
+<misterromdescription>
+	<name>World Rally Championship (version 1.0, checksum 8AA2)</name>
+	<setname>wrallyb</setname>
+	<year>1993</year>
+	<manufacturer>Gaelco</manufacturer>
+	<mameversion>0289</mameversion>
+	<!-- wrallyb.rom, 0x500000 bytes; the md5 is the finished file's -->
+	<rom index="0" zip="wrally.zip" md5="6ef25f0aed2472b6d18ab56949779b26">
+		<interleave output="16">
+			<part name="rally_c23.c23" crc="ddd6f833" map="01"/>
+			<part name="rally_c22.c22" crc="59a0d35c" map="10"/>
+		</interleave>
+		<part name="wrdallas.bin" crc="547d1768"/>
+		<part>4C 32</part>
+		<part repeat="0xf7ffe">00</part>
+		<part name="sound c-1.c1" crc="2d69c9b8"/>
+		<interleave output="32">
+			<part name="rally h-12.h12" crc="3353dc00" map="0021"/>
+			<part name="rally h-8.h8" crc="58dcd024" map="2100"/>
+		</interleave>
+	</rom>
+</misterromdescription>
