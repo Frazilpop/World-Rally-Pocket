@@ -181,12 +181,16 @@ module wrally_state #(
     // ================================================================ the clean point
     // seek_ok is a clock old, so it only picks the moments worth a hold; with
     // board time held everything it looks at stands, and is looked at again.
+    // One that didn't fit is let go by (`passed`) until the 68000 has moved off
+    // it: held again as soon as the hold drops, it would stand there, no better,
+    // until the window closed.
     wire  stopirq = fx_uaddr == SS_STOP_UA && (fx_misc[1] || (cpu_ipl6 && fx_sr[10:8] < 3'd6));
     logic seek_ok;
     always_ff @(posedge clk)
         seek_ok <= vcnt >= V_FIRST && vcnt < V_AFTER && irq_run && !paused &&
                    oki_quiet;
-    assign ss_stop = st == E_SEEK && seek_ok && fx_point;
+    logic passed;
+    assign ss_stop = st == E_SEEK && seek_ok && fx_point && !passed;
 
     // ================================================================ regions
     logic        rd_busy, wr_busy;
@@ -409,6 +413,7 @@ module wrally_state #(
         if (ss_vec && vec3_seen && cpu_asn) begin ss_vec <= 1'b0; vec3_seen <= 1'b0; end
 
         // ---- where it is
+        if (!fx_point) passed <= 1'b0;
         case (st)
         E_RUN:
             if (ss_save) begin
@@ -431,7 +436,7 @@ module wrally_state #(
                     sv_v <= vcnt; sv_h <= hcnt; sv_px <= px;
                     sv_stop <= fx_uaddr == SS_STOP_UA;
                     ch_pos <= '0; mc_pos <= '0; cnt <= '0; st <= E_FROZEN;
-                end else st <= E_SEEK;
+                end else begin passed <= 1'b1; st <= E_SEEK; end
             end
         end
 
@@ -546,6 +551,7 @@ module wrally_state #(
             ss_freeze <= 1'b0; ss_hold <= 1'b0; oki_scan <= 1'b0; oki_clr <= 1'b0;
             ss_park68 <= 1'b0; ss_parkdisp68 <= 1'b0; ss_rst68 <= 1'b0; ss_run68 <= 1'b0;
             ss_vec <= 1'b0; vec3_seen <= 1'b0; okiseek <= 1'b0; loaded <= 1'b0; retry <= 1'b0;
+            passed <= 1'b0;
             ch_pos <= '0; mc_pos <= '0; ch_done <= 1'b0; mc_done <= 1'b0; ss_cinval <= 1'b0;
         end
     end
