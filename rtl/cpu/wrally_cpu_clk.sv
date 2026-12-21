@@ -42,7 +42,19 @@ module wrally_cpu_clk (
     output wire mid,            // between a phi1 and its phi2
     output wire DTACKn,
     output wire [11:0] owed,    // board time behind wall time, in ticks
-    output reg  lost            // a clock dropped with the credit full
+    output reg  lost,           // a clock dropped with the credit full
+
+    // Save states (wrally_state). In ss_freeze board time stands still and
+    // keeps its place; ss_stop, on a clock with a phi1 due, holds it back (and
+    // `hold` from the next). ss_run clocks the 68000 alone under the freeze, as fast as
+    // the ROM lets it, with no tick; a phi1 given always gets its phi2.
+    input  wire ss_stop,
+    input  wire ss_freeze,
+    input  wire ss_run,
+    input  wire ss_we,          // load the place: acc and the credit
+    input  wire [5:0]  ss_acc_d,
+    input  wire [11:0] ss_credit_d,
+    output wire [5:0]  ss_acc_q
 );
 
 reg  [5:0]  acc;
@@ -53,12 +65,18 @@ reg         ph;                 // 0: phi1 next, 1: phi2 next
 wire        gain = run && (acc >= 6'd36);
 // Enables are registered: one may still land in the clock after AS falls,
 // which is S3, two phases before the 68000 samples DTACK.
-wire        go   = run && !rom_wait && !hold;
+wire        go   = run && !rom_wait && !hold && !ss_stop;
+wire        sgo  = (ss_run || ph) && !rom_wait;
+assign ss_acc_q  = acc;
 
 always @(posedge clk) begin
     if (rst) begin
         acc <= 6'd0; credit <= 12'd0; ph <= 1'b0;
         cpu_cen <= 1'b0; cpu_cenb <= 1'b0; tick <= 1'b0; lost <= 1'b0;
+    end else if (ss_freeze) begin
+        cpu_cen <= 1'b0; cpu_cenb <= 1'b0; tick <= 1'b0; lost <= 1'b0;
+        if (sgo) begin cpu_cen <= ~ph; cpu_cenb <= ph; ph <= ~ph; end
+        if (ss_we) begin acc <= ss_acc_d; credit <= ss_credit_d; end
     end else begin
         if (run) acc <= gain ? acc + 6'd12 - 6'd48 : acc + 6'd12;
         cpu_cen <= 1'b0; cpu_cenb <= 1'b0; tick <= 1'b0; lost <= 1'b0;

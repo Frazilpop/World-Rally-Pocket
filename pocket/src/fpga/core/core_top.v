@@ -394,6 +394,7 @@ synch_3 s_rstn48 (.i(reset_n), .o(reset_n_48), .clk(clk_core), .rise(), .fall())
 // only registers are read here, so nothing has to latch an address).
 
 wire [31:0] cmd_bridge_rd_data;
+wire [31:0] ss_bridge_rd;                  // the save states' window (pocket_state)
 
 // ---- settings written by APF (instance JSON, interact.json)
 //
@@ -458,6 +459,7 @@ always @(posedge clk_74a) begin
     32'hF1000000: bridge_rd_data <= opt_74;
     32'hF1000014: bridge_rd_data <= {31'd0, diag_74};
     32'hF1000018: bridge_rd_data <= {31'd0, usc_74};
+    32'h4???????: bridge_rd_data <= ss_bridge_rd;
     32'hF8??????: bridge_rd_data <= cmd_bridge_rd_data;
     default:      bridge_rd_data <= 32'd0;
     endcase
@@ -501,22 +503,23 @@ wire     [31:0] rtc_date_bcd;
 wire     [31:0] rtc_time_bcd;
 wire            rtc_valid;
 
-wire            savestate_supported   = 1'b0;
-wire    [31:0]  savestate_addr        = 32'd0;
-wire    [31:0]  savestate_size        = 32'd0;
-wire    [31:0]  savestate_maxloadsize = 32'd0;
+// Sleep and Memories (pocket_state, below): 64 KB at 0x4
+wire            savestate_supported   = 1'b1;
+wire    [31:0]  savestate_addr        = 32'h4000_0000;
+wire    [31:0]  savestate_size        = 32'h0001_0000;
+wire    [31:0]  savestate_maxloadsize = 32'h0001_0000;
 
 wire            savestate_start;
-wire            savestate_start_ack   = 1'b0;
-wire            savestate_start_busy  = 1'b0;
-wire            savestate_start_ok    = 1'b0;
-wire            savestate_start_err   = 1'b0;
+wire            savestate_start_ack;
+wire            savestate_start_busy;
+wire            savestate_start_ok;
+wire            savestate_start_err;
 
 wire            savestate_load;
-wire            savestate_load_ack    = 1'b0;
-wire            savestate_load_busy   = 1'b0;
-wire            savestate_load_ok     = 1'b0;
-wire            savestate_load_err    = 1'b0;
+wire            savestate_load_ack;
+wire            savestate_load_busy;
+wire            savestate_load_ok;
+wire            savestate_load_err;
 
 wire            osnotify_inmenu;
 
@@ -637,7 +640,11 @@ pocket_sync_bus #(.W(23), .INIT({4'd0, 16'hFFDF, 3'b000})) s_cfg48 (
     .q   ({game,    dsw,    host_rst, diag_opt, underscan})
 );
 
-wire board_rst = rst_por | ~reset_n_48 | host_rst;
+// A load of a save state keeps the Pocket's reset off the board from the
+// file's header to its end (a wake's file comes before Reset Exit), and one
+// that could not be finished resets it (pocket_state).
+wire ss_hold_reset, ss_abort, ss_pause_lift, ss_load_blank;
+wire board_rst = rst_por | ((~reset_n_48 | host_rst) & ~ss_hold_reset) | ss_abort;
 
 // ================================================================== inputs
 //
@@ -660,11 +667,13 @@ wire inmenu_48;
 synch_3 s_inmenu48 (.i(osnotify_inmenu), .o(inmenu_48), .clk(clk_core), .rise(), .fall());
 
 // B also closes the Pocket's menu, so presses with the menu open shift
-// nothing.
+// nothing. A save state holds the gear, so a load sets it.
+wire gear_we, gear_d;
 reg  gear1 = 1'b0, k1b_q = 1'b0;
 always @(posedge clk_core) begin
     k1b_q <= k1[5];
     if (board_rst)                         gear1 <= 1'b0;
+    else if (gear_we)                      gear1 <= gear_d;
     else if (k1[5] && !k1b_q && !inmenu_48) gear1 <= ~gear1;
 end
 
@@ -865,6 +874,11 @@ pin_ddio_clk u_dram_clk (
 //     The picture goes black at once (below); the board stops at the next
 //     vblank and starts again at the first one after the menu closes.
 //
+//     A save or a load of a state runs the game on until it is done, menu
+//     open or not (ss_pause_lift), and the pause comes back at a vblank after.
+//   - A load sets the board going by itself: its place in the frame is in the
+//     state.
+//
 // The video itself never stops or resets: wrally_video_timing has no
 // reset, so a Reset Game keeps the frame where it was.
 wire        ce_pix, hs, vs, hblank, vblank_b;
@@ -875,9 +889,51 @@ reg         pause_b  = 1'b0;
 always @(posedge clk_core) begin
     vb_q <= vblank_b;
     if (board_rst)                  board_go <= 1'b0;
-    else if (vb_rise && rom_loaded) board_go <= 1'b1;
-    if (vb_rise) pause_b <= inmenu_48;
+    else if ((vb_rise && rom_loaded) || ss_hold_reset) board_go <= 1'b1;
+    if (vb_rise) pause_b <= inmenu_48 & ~ss_pause_lift;
 end
+
+// ============================================================= save states
+wire        ss_save, ss_go, ss_rd, ss_wr, ss_loading, ss_refused, ss_frozen;
+wire [1:0]  ss_status;
+wire [14:0] ss_addr;
+wire [15:0] ss_do, ss_di;
+pocket_state u_state (
+    .clk_74a             (clk_74a),
+    .clk                 (clk_core),
+    .bridge_endian_little(bridge_endian_little),
+    .bridge_addr         (bridge_addr),
+    .bridge_rd           (bridge_rd),
+    .bridge_rd_data      (ss_bridge_rd),
+    .bridge_wr           (bridge_wr),
+    .bridge_wr_data      (bridge_wr_data),
+    .savestate_start     (savestate_start),
+    .savestate_start_ack (savestate_start_ack),
+    .savestate_start_busy(savestate_start_busy),
+    .savestate_start_ok  (savestate_start_ok),
+    .savestate_start_err (savestate_start_err),
+    .savestate_load      (savestate_load),
+    .savestate_load_ack  (savestate_load_ack),
+    .savestate_load_busy (savestate_load_busy),
+    .savestate_load_ok   (savestate_load_ok),
+    .savestate_load_err  (savestate_load_err),
+    .reset_n             (reset_n),
+    .rom_loaded          (rom_loaded),
+    .ss_save             (ss_save),
+    .ss_go               (ss_go),
+    .ss_status           (ss_status),
+    .ss_loading          (ss_loading),
+    .ss_refused          (ss_refused),
+    .ss_addr             (ss_addr),
+    .ss_rd               (ss_rd),
+    .ss_do               (ss_do),
+    .ss_wr               (ss_wr),
+    .ss_di               (ss_di),
+    .pause_lift          (ss_pause_lift),
+    .hold_reset          (ss_hold_reset),
+    .load_blank          (ss_load_blank),
+    .abort_rst           (ss_abort)
+);
 
 // ================================================================== board
 wire [7:0]  r, g, b;
@@ -924,7 +980,23 @@ wrally_board #(.SDR_AW(SDR_AW), .NP(NP)) u_board (
     .diag_owed    (diag_owed),
     .diag_irq     (diag_irq),
     .diag_spr_cut (diag_spr_cut),
-    .diag_tm_ovr  (diag_tm_ovr)
+    .diag_tm_ovr  (diag_tm_ovr),
+
+    .ss_rst     (rst_por | ~rom_loaded | ss_abort),
+    .game       (game),
+    .ss_save    (ss_save),
+    .ss_go      (ss_go),
+    .ss_status  (ss_status),
+    .ss_loading (ss_loading),
+    .ss_refused (ss_refused),
+    .ss_addr    (ss_addr),
+    .ss_rd      (ss_rd),
+    .ss_do      (ss_do),
+    .ss_wr      (ss_wr),
+    .ss_di      (ss_di),
+    .ss_frozen  (ss_frozen),
+    .gear_we    (gear_we),
+    .gear_d     (gear_d)
 );
 
 // ============================================================ DIAGNOSTICS
@@ -1072,8 +1144,9 @@ pocket_diag u_diag (
     .r_out  (dr), .g_out (dg), .b_out (db)
 );
 
-// Black behind the Pocket's menu: the game is paused under it.
-assign {mr, mg, mb} = inmenu_48 ? 24'd0 : {dr, dg, db};
+// Black behind the Pocket's menu: the game is paused under it. And while a
+// load fills the board.
+assign {mr, mg, mb} = (inmenu_48 | ss_load_blank) ? 24'd0 : {dr, dg, db};
 
 // ================================================================== video
 assign video_rgb_clock    = clk_vid;
@@ -1115,7 +1188,7 @@ pocket_audio u_audio (
     .rst    (board_rst | ~board_go),
     .sample (snd_sample),
     .din    (snd_b),
-    .paused (pause_b),
+    .paused (pause_b | ss_frozen),
     .dout   (snd),
     .under  (aud_under),
     .over   (aud_over)

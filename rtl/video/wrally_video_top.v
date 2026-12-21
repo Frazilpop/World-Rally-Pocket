@@ -33,13 +33,17 @@ module wrally_video_top #(
     output wire        ce_pix_o,
     output wire        vblank_irq,
     output wire        spr_cut,     // a sprite line cut short (the platform's diagnostics)
-    output wire        tm_late      // a visible tile half fetched late (likewise)
+    output wire        tm_late,     // a visible tile half fetched late (likewise)
+    output wire [9:0]  hpos_o,      // the raster's place, for the save states
+    output wire [8:0]  vpos_o
 );
 
     localparam integer GFXLEAD = 7;
     localparam LATV = 5 + GFXLEAD;
 
     wire [9:0] hpos; wire [8:0] vpos;
+    assign hpos_o = hpos;
+    assign vpos_o = vpos;
     wire hs_i, vs_i, hb_i, vb_i, de_i;
     wrally_video_timing u_timing (
         .clk(clk), .rst(rst), .ce_pix(ce_pix),

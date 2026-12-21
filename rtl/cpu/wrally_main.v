@@ -48,33 +48,116 @@ module wrally_main (
     // held in reset
     input  wire [14:0] mcu_dl_addr,
     input  wire [ 7:0] mcu_dl_data,
-    input  wire        mcu_dl_we
+    input  wire        mcu_dl_we,
+
+    // ---------------------------------------------------- save states
+    // wrally_state's side (rtl/top/wrally_state.sv says how it is used).
+    // Board time and the 68000
+    input  wire        ss_stop, ss_freeze, ss_run68, ss_park68, ss_parkdisp68, ss_rst68,
+    output wire        fx_point,        // at an instruction's first microword, no phi due
+    output wire        fx_atstart, fx_atdisp, fx_busidle,
+    output wire [ 9:0] fx_uaddr,
+    output wire [31:0] fx_regq, fx_pc,
+    output wire [15:0] fx_sr, fx_misc, fx_grpdisp, fx_clk,
+    input  wire [ 4:0] fx_rega,
+    input  wire        fx_regwe,
+    input  wire [31:0] fx_regd,
+    input  wire        fx_srwe, fx_miscwe, fx_grpwe, fx_clkwe,
+    input  wire [15:0] fx_srd, fx_miscd, fx_grpd, fx_clkd,
+    input  wire        ss_vec,          // the reset vectors answered from here
+    input  wire [31:0] ss_vec_sp, ss_vec_pc,
+    output wire        ss_cpu_asn,
+    output wire        ss_cpu_vec3,     // its address is the last of them
+    output wire        ss_cpu_ipl6,     // an IRQ 6 standing at its pins
+    // the 68000's bus, for the memories it reaches
+    input  wire        ss_bus, ss_as, ss_rw,
+    input  wire [23:1] ss_a,
+    input  wire [15:0] ss_d,
+    output wire [15:0] ss_bus_q,
+    // the latches: four loads, all read as they stand
+    input  wire [ 3:0] ss_aux_we,
+    input  wire [15:0] ss_aux_d,
+    output wire [15:0] ss_lat_q, ss_vdw_q, ss_vde_q, ss_vdd_q,
+    input  wire        ss_clkw,         // board time's place
+    input  wire [ 5:0] ss_acc_d,
+    input  wire [11:0] ss_credit_d,
+    output wire [ 5:0] ss_acc_q,
+    // the DS5002FP
+    output wire        mcu_safe,
+    input  wire        mcu_sh,
+    input  wire [15:0] mcu_di,
+    output wire [15:0] mcu_do,
+    input  wire        mcu_ram, mcu_ram_we,
+    input  wire [ 6:0] mcu_ram_a,
+    input  wire [ 7:0] mcu_ram_d,
+    output wire [ 7:0] mcu_ram_q,
+    // the OKI
+    input  wire        oki_clr,
+    output wire        oki_quiet, oki_ctl_quiet,
+    input  wire        oki_we, oki_twe,
+    input  wire [15:0] oki_d,
+    output wire [13:0] oki_q,
+    output wire [15:0] oki_tq,
+    input  wire        oki_scan, oki_gsh, oki_gi,
+    output wire        oki_go
 );
 
     wire [23:1] eab;
     wire        ASn, LDSn, UDSn, eRWn;
+    wire [23:1] c_eab;
+    wire        c_ASn, c_LDSn, c_UDSn, c_eRWn;
+    wire [15:0] c_oEdb;
     wire [15:0] oEdb;
     reg  [15:0] iEdb;
     wire        DTACKn;
     reg         VPAn;
     wire        FC0, FC1, FC2;
     reg         IPL2n;
-    wire [2:0]  fc = {FC2, FC1, FC0};
+    wire [2:0]  fc = ss_bus ? 3'd5 : {FC2, FC1, FC0};
     wire        cpu_cen, cpu_cenb, cpu_mid;
 
     fx68k u_cpu (
         .clk(clk), .HALTn(1'b1),
-        .extReset(rst), .pwrUp(rst),
+        .extReset(rst | ss_rst68), .pwrUp(rst),
         .enPhi1(cpu_cen), .enPhi2(cpu_cenb),
-        .eRWn(eRWn), .ASn(ASn), .LDSn(LDSn), .UDSn(UDSn),
+        .eRWn(c_eRWn), .ASn(c_ASn), .LDSn(c_LDSn), .UDSn(c_UDSn),
         .E(), .VMAn(), .FC0(FC0), .FC1(FC1), .FC2(FC2),
         .BGn(), .oRESETn(), .oHALTEDn(),
         .DTACKn(DTACKn), .VPAn(VPAn), .BERRn(1'b1),
         .BRn(1'b1), .BGACKn(1'b1),
 
         .IPL0n(1'b1), .IPL1n(IPL2n), .IPL2n(IPL2n),
-        .iEdb(iEdb), .oEdb(oEdb), .eab(eab)
+        .iEdb(vec_hit ? vec_q : iEdb), .oEdb(c_oEdb), .eab(c_eab),
+
+        .ssPark(ss_park68), .ssParkDisp(ss_parkdisp68),
+        .ssAtStart(fx_atstart), .ssAtDisp(fx_atdisp), .ssBusIdle(fx_busidle),
+        .ssUaddr(fx_uaddr),
+        .ssRegA(fx_rega), .ssRegQ(fx_regq), .ssRegWe(fx_regwe), .ssRegD(fx_regd),
+        .ssPc(fx_pc), .ssSr(fx_sr),
+        .ssMisc(fx_misc), .ssGrpDisp(fx_grpdisp), .ssClk(fx_clk),
+        .ssSrWe(fx_srwe), .ssSrD(fx_srd),
+        .ssMiscWe(fx_miscwe), .ssMiscD(fx_miscd),
+        .ssGrpWe(fx_grpwe), .ssGrpD(fx_grpd),
+        .ssClkWe(fx_clkwe), .ssClkD(fx_clkd)
     );
+
+    // Save states: wrally_state drives the bus in the 68000's place, a word a
+    // cycle, while the 68000 stands still. All below sees one bus.
+    assign eab  = ss_bus ? ss_a   : c_eab;
+    assign ASn  = ss_bus ? ~ss_as : c_ASn;
+    assign UDSn = ss_bus ? ~ss_as : c_UDSn;
+    assign LDSn = ss_bus ? ~ss_as : c_LDSn;
+    assign eRWn = ss_bus ? ss_rw  : c_eRWn;
+    assign oEdb = ss_bus ? ss_d   : c_oEdb;
+    assign ss_bus_q = iEdb;
+
+    // a load lets the 68000 out of its reset on the state's own SSP and PC
+    wire        vec_hit = ss_vec && c_eab[23:3] == 21'd0;
+    wire [15:0] vec_q   = c_eab[2] ? (c_eab[1] ? ss_vec_pc[15:0] : ss_vec_pc[31:16])
+                                   : (c_eab[1] ? ss_vec_sp[15:0] : ss_vec_sp[31:16]);
+    assign ss_cpu_asn  = c_ASn;
+    assign ss_cpu_vec3 = c_eab[23:1] == 23'd3;
+    assign ss_cpu_ipl6 = ~IPL2n;
 
     wire [23:0] addr = {eab, 1'b0};
     wire        uds  = ~UDSn;
@@ -117,7 +200,9 @@ module wrally_main (
         .rst(rst), .clk(clk), .run(game_run),
         .ASn(ASn), .rom_wait(bus_busy), .hold(cpu_hold),
         .cpu_cen(cpu_cen), .cpu_cenb(cpu_cenb), .tick(cpu_tick), .mid(cpu_mid),
-        .DTACKn(dtack_raw), .owed(cpu_owed), .lost(cpu_lost)
+        .DTACKn(dtack_raw), .owed(cpu_owed), .lost(cpu_lost),
+        .ss_stop(ss_stop), .ss_freeze(ss_freeze), .ss_run(ss_run68),
+        .ss_we(ss_clkw), .ss_acc_d(ss_acc_d), .ss_credit_d(ss_credit_d), .ss_acc_q(ss_acc_q)
     );
 
     assign DTACKn = (fc == 3'd7) ? 1'b1 : dtack_raw;
@@ -132,7 +217,7 @@ module wrally_main (
     assign vmem_cs_pal     = cs_pal;
     assign vmem_cs_spr     = cs_spr;
     assign vmem_we         = wr_ack & ~rw_rd & (cs_vram | cs_pal | cs_spr);
-    assign vmem_vram_wdata = dec_word;
+    assign vmem_vram_wdata = ss_bus ? oEdb : dec_word;     // (a state holds the VRAM as it stands)
     assign vmem_io_wdata   = oEdb;
 
     wire [15:0] dec_word;
@@ -220,11 +305,11 @@ module wrally_main (
             okibank_stb  <= 1'b0;
             oki_wr_stb   <= 1'b0;
 
-            if (vblank_irq) irq_pending <= 1'b1;
+            if (vblank_irq) irq_pending <= 1'b1;        // (none comes in the freeze)
             // IPL moves with phi2's clock or after it, never between phi1 and
             // phi2: where it lands against the phases decides which instruction
             // takes the IRQ, and a hold of board time can come between them
-            if (!cpu_mid) IPL2n <= ~irq_pending;
+            if (!cpu_mid && !ss_freeze) IPL2n <= ~irq_pending;
 
             if (~ASn) begin
                 if (fc == 3'd7) VPAn <= 1'b0;
@@ -235,7 +320,7 @@ module wrally_main (
 
             if (wr_ack) begin
                 if (fc == 3'd7) begin
-                    irq_pending <= 1'b0;
+                    if (!ss_freeze) irq_pending <= 1'b0;
                 end else if (~rw_rd) begin
                     if (cs_vregs) begin
                         if (uds) vregs[addr[2:1]][15:8] <= oEdb[15:8];
@@ -261,7 +346,7 @@ module wrally_main (
                 pend_is2nd  <= is2nd;
                 pend_vramwr <= (~rw_rd) & cs_vram;
             end
-            if (as_rising) begin
+            if (as_rising && !ss_freeze) begin
                 if (pend_vramwr) begin
 
                     vdec_prev_wr   <= 1'b1;
@@ -272,8 +357,22 @@ module wrally_main (
                     vdec_prev_wr <= 1'b0;
                 end
             end
+            if (ss_aux_we[0]) {irq_pending, IPL2n} <= ss_aux_d[1:0];
+            if (ss_aux_we[1]) {vdec_prev_wr, vdec_prev_woff} <= {ss_aux_d[15], ss_aux_d[12:0]};
+            if (ss_aux_we[2]) vdec_last_enc <= ss_aux_d;
+            if (ss_aux_we[3]) vdec_last_dec <= ss_aux_d;
         end
     end
+
+    assign ss_lat_q = {outlatch, okibank, 2'b00, irq_pending, IPL2n};
+    assign ss_vdw_q = {vdec_prev_wr, 2'b00, vdec_prev_woff};
+    assign ss_vde_q = vdec_last_enc;
+    assign ss_vdd_q = vdec_last_dec;
+    // A clock to freeze on, as far as the 68000 goes: an instruction's first
+    // microword waiting for a phi1 that is not yet given, the cycle before
+    // seen through by everything here.
+    assign fx_point = fx_atstart && !cpu_cen && !cpu_cenb && !cpu_mid && c_ASn && asn_d &&
+                      !ds_d && !outlatch_stb && !okibank_stb && !oki_wr_stb;
 
     // Q0 and Q1 low lock the coin mechanisms out: a coin is turned back and
     // its switch never closes. MAME (coin_lockout, on by default) reads the
@@ -285,7 +384,8 @@ module wrally_main (
         .cs_outlatch(outlatch_stb), .outlatch_a(addr[6:4]), .outlatch_d0(bus_lo[0]),
         .outlatch(outlatch),
         .cs_okibank(okibank_stb), .okibank_in(bus_lo[3:0]), .okibank(okibank),
-        .flip_screen(flip_screen)
+        .flip_screen(flip_screen),
+        .ss_we(ss_aux_we[0]), .ss_d(ss_aux_d[15:4])
     );
 
     wire [7:0] oki_dout;
@@ -294,7 +394,11 @@ module wrally_main (
         .cs_oki(oki_wr_stb), .rwn(1'b0), .din(bus_lo), .dout(oki_dout),
         .okibank(okibank),
         .sample_addr(oki_rom_addr), .sample_data(oki_rom_data), .sample_ok(oki_rom_ok),
-        .sound(sound), .sample_tick(snd_sample)
+        .sound(sound), .sample_tick(snd_sample),
+        .ss_freeze(ss_freeze), .ss_clr(oki_clr), .ss_quiet(oki_quiet), .ss_ctl_quiet(oki_ctl_quiet),
+        .ss_we(oki_we), .ss_d(oki_d[13:0]), .ss_q(oki_q),
+        .ss_twe(oki_twe), .ss_td(oki_d), .ss_tq(oki_tq),
+        .ss_scan(oki_scan), .ss_gsh(oki_gsh), .ss_gi(oki_gi), .ss_go(oki_go)
     );
 
     // ---------------------------------------------------------------- DS5002FP
@@ -320,7 +424,10 @@ module wrally_main (
         .clk(clk), .rst(rst), .cen(mcu_cen),
         .rom_addr(mcu_rom_addr), .rom_en(mcu_rom_en), .rom_byte(mcurom_q),
         .xdata_rd(mcu_xrd), .xdata_wr(mcu_xwr), .xdata_addr(mcu_xaddr),
-        .xdata_dout(mcu_xdout), .xdata_din(wram_mcu_q)
+        .xdata_dout(mcu_xdout), .xdata_din(wram_mcu_q),
+        .ss_safe(mcu_safe), .ss_sh(mcu_sh), .ss_di(mcu_di), .ss_do(mcu_do),
+        .ss_ram(mcu_ram), .ss_ram_we(mcu_ram_we), .ss_ram_a(mcu_ram_a),
+        .ss_ram_d(mcu_ram_d), .ss_ram_q(mcu_ram_q)
     );
 
     reg        mcu_rd_addr0_q;
@@ -331,7 +438,7 @@ module wrally_main (
 
     wire        wr68_wram = wr_ack & ~rw_rd & cs_wram & (fc != 3'd7);
 
-    wire        mcu_src_we  = mcu_xwr;
+    wire        mcu_src_we  = mcu_xwr & ~ss_freeze;     // (the moving chain writes nothing)
     wire [12:0] mcu_src_adr = mcu_xaddr[13:1];
     wire [15:0] mcu_src_dat = {mcu_xdout, mcu_xdout};
     wire        mcu_src_whi = ~mcu_xaddr[0];

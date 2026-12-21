@@ -49,15 +49,15 @@ done
 #
 # jt6295: the OKI M6295, at the Mille Miglia core's pin.
 #
-# fx68k: jtfpga/fx68k, whose hdl/verilator/ flattens the s_nanod struct that
-# Verilator cannot simulate in upstream's fx68k.sv (BLKANDNBLK on 'Nanod').
-# Synthesis takes hdl/, simulation hdl/verilator/.
+# fx68k: jtfpga/fx68k. Synthesis and simulation both take hdl/, with the save
+# states' port patched in; the simulation packs its structs first, which is
+# all Verilator asks for (sim/wrally/build.sh).
 
 DEPS=(
   "gaelco-fpga|jlrh/gaelco-fpga|main|the board: 68000 bus, VRAM decryption, tilemaps, sprites, OKI glue|GPL-3.0|yes|"
   "jtcores|jotego/jtcores|master|jtframe RAM primitives; jt8051 and the ucode tool that makes its headers|GPL-3.0-or-later|no|/LICENSE /modules/jtframe/LICENSE /modules/jtframe/hdl/ram/* /modules/jtframe/hdl/cpu/jtframe_8751mcu.v /modules/jtframe/hdl/sound/audio_mod.yaml /modules/jtframe/src/* /modules/jt8051/*"
   "jt6295|jotego/jt6295|master|OKI M6295 ADPCM|GPL-3.0-or-later|yes|"
-  "fx68k|jtfpga/fx68k|master|68000 main CPU (Verilator variant)|GPL-3.0-only|yes|"
+  "fx68k|jtfpga/fx68k|master|68000 main CPU|GPL-3.0-only|yes|"
   "pocket-utils|agg23/analogue-pocket-utils|master|Pocket shell IP: data loader, PSRAM, I2S audio, sync FIFO|MIT|yes|"
 )
 
@@ -210,15 +210,18 @@ for entry in "${DEPS[@]}"; do
   printf '%-14s %s %s\n' "$name" "$repo" "$(pin "$dest")" >> "$LOCK.tmp"
 
   # Local patches: tools/patches/<name>-*.patch, made with `git -C
-  # third_party/<name> diff`, applied on top of the pin. The clone stays
-  # upstream's plus a diff that is committed here, so a fresh checkout builds
-  # the same core. Already applied (reverse applies cleanly) is skipped; one
-  # that no longer applies after --update is a warning to go and rebase it.
+  # third_party/<name> diff`, applied on top of the pin in name order, each on
+  # top of the ones before it. The clone stays upstream's plus a diff that is
+  # committed here, so a fresh checkout builds the same core. A stack already
+  # in place (tools/patch_stack.sh) is skipped; one that no longer applies
+  # after --update is a warning to go and rebase it.
+  if "$ROOT/tools/patch_stack.sh" "$name"; then
+    echo "  $name: local patches already applied"
+    continue
+  fi
   for patch in "$ROOT"/tools/patches/"$name"-*.patch; do
     [ -f "$patch" ] || continue
-    if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
-      echo "  $name: $(basename "$patch") already applied"
-    elif git -C "$dest" apply --check "$patch" 2>/dev/null; then
+    if git -C "$dest" apply --check "$patch" 2>/dev/null; then
       git -C "$dest" apply "$patch"
       echo "  $name: applied $(basename "$patch")"
     else
@@ -337,6 +340,6 @@ Useful paths now available:
   third_party/mame/src/mame/gaelco/gaelco_ds5002fp.*        the DS5002FP
   third_party/mame/src/devices/sound/okim6295.cpp           OKI M6295
   third_party/jt6295/hdl/                                   OKI M6295 (jotego)
-  third_party/fx68k/hdl/verilator/                          68000 (simulation)
+  third_party/fx68k/hdl/                                    68000
   third_party/pocket-utils/ip/                              the Pocket shell's IP
 NEXT

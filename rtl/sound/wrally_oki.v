@@ -17,7 +17,28 @@ module wrally_oki (
     input  wire        sample_ok,
 
     output wire signed [13:0] sound,
-    output wire        sample_tick
+    output wire        sample_tick,
+
+    // Save states (wrally_state). ss_quiet: the queue empty and everything in
+    // it taken, jt6295's control machine idle, no slot begun in the sample
+    // (tools/patches/jt6295-state.patch). In ss_freeze (cen held) nothing here
+    // moves; ss_clr empties the queue and puts jt6295 in the quiet part of its
+    // sample; ss_we loads what is left in the queue's logic, ss_twe jt6295's
+    // sample counters; ss_scan and ss_gsh work its chain.
+    input  wire        ss_freeze,
+    input  wire        ss_clr,
+    output wire        ss_quiet,
+    output wire        ss_ctl_quiet,    // the control machine alone
+    input  wire        ss_we,
+    input  wire [13:0] ss_d,
+    output wire [13:0] ss_q,
+    input  wire        ss_twe,
+    input  wire [15:0] ss_td,
+    output wire [15:0] ss_tq,
+    input  wire        ss_scan,
+    input  wire        ss_gsh,
+    input  wire        ss_gi,
+    output wire        ss_go
 );
 
     reg  cs_d;
@@ -115,6 +136,15 @@ module wrally_oki (
             cmd2 <= 1'b0; jcmd2 <= 1'b0; mbusy <= 4'd0;
             stq <= 4'd0; lq <= 4'd0; spq <= 4'd0; jstop <= 4'd0; gap <= 6'd0;
             bank_d <= okibank; jt_bank <= okibank;
+        end else if (ss_freeze) begin
+            // (held, or the chain moving through jt6295 would look like
+            // channels that have ended)
+            bank_d <= okibank; jt_bank <= okibank;
+            if (ss_clr) begin
+                q_rd <= 3'd0; q_wr <= 3'd0; q_n <= 4'd0; gap <= 6'd0;
+                spq <= 4'd0; jstop <= 4'd0;
+            end
+            if (ss_we) {cmd2, jcmd2, mbusy, stq, lq} <= ss_d;
         end else begin
             mbusy <= n_mbusy; stq <= n_stq; lq <= n_lq; spq <= n_spq; jstop <= n_jstop;
             if (push) begin
@@ -142,6 +172,12 @@ module wrally_oki (
     end
     assign dout = {4'hf, mbusy};
 
+    wire ss_phase;
+    assign ss_q     = {cmd2, jcmd2, mbusy, stq, lq};
+    assign ss_quiet = ss_phase && ss_ctl_quiet && q_n == 4'd0 && gap == 6'd0 &&
+                      jstop == 4'd0 && spq == 4'd0 && !jt_wr && !wr_pulse && !cs_oki &&
+                      okibank == bank_d && jt_bank == okibank;
+
     wire wrn = ~jt_wr;
 
     wire [17:0] core_addr;
@@ -161,7 +197,16 @@ module wrally_oki (
         .rom_data ( sample_data ),
         .rom_ok   ( sample_ok   ),
         .sound    ( sound       ),
-        .sample   ( sample_tick )
+        .sample   ( sample_tick ),
+        .ss_scan  ( ss_scan     ),
+        .ss_gsh   ( ss_gsh      ),
+        .ss_gi    ( ss_gi       ),
+        .ss_go    ( ss_go       ),
+        .ss_quiet ( ss_ctl_quiet),
+        .ss_phase ( ss_phase    ),
+        .ss_twe   ( ss_twe | ss_clr ),
+        .ss_td    ( ss_twe ? ss_td : 16'h0080 ),    // cnt 32, base 0: quiet
+        .ss_tq    ( ss_tq       )
     );
 endmodule
 

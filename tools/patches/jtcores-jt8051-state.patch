@@ -1,0 +1,236 @@
+diff --git a/modules/jt8051/hdl/jt8051.v b/modules/jt8051/hdl/jt8051.v
+index f02d78a..364cd30 100644
+--- a/modules/jt8051/hdl/jt8051.v
++++ b/modules/jt8051/hdl/jt8051.v
+@@ -25,7 +25,19 @@ module jt8051(
+     output     [ 7:0] x_dout,
+     output     [15:0] x_addr,
+     output            x_wr,
+-    output            x_acc
++    output            x_acc,
++    // Save states (World-Rally-Pocket, 2026-12-20). ss_safe: the microword
++    // that stands takes no byte from a memory and makes no MOVX, so nothing
++    // is in flight outside the registers (it has cen's two clocks to settle).
++    // Hold cen there and the CPU's state is 368 bits of chain, 16 at a time,
++    // ss_di to ss_do, a move on each ss_sh: 23 moves with ss_do fed back leave
++    // it as it was, 23 of a saved stream put that state in. While it moves, the
++    // MOVX outputs mean nothing. The pins' last samples are left out (with the
++    // pins tied high they are always 1).
++    input             ss_sh,
++    input      [15:0] ss_di,
++    output     [15:0] ss_do,
++    output            ss_safe
+ );
+ 
+ wire [ 7:0] ir, a, b, psw, sp, sfr_dout, sfr_addr, sfr_din;
+@@ -41,6 +53,7 @@ wire [ 1:0] code_sel, x_sel, xwr_sel;
+ wire        alu_cy, alu_ac, alu_ov, alu_neq, cond;
+ wire        wr, sp_inc, sp_dec, x_acc_i, latch, sfr_we, sfr_latch;
+ wire        irq, irq_take, reti, instruction_end, next_instruction;
++wire [15:0] ss_c2r, ss_r2p;
+ 
+ `ifdef SIMULATION
+ reg         cen_l;
+@@ -80,7 +93,11 @@ jt8051_ctrl u_ctrl(
+     .irq_take         ( irq_take         ),
+     .reti             ( reti             ),
+     .instruction_end  ( instruction_end  ),
+-    .next_instruction ( next_instruction )
++    .next_instruction ( next_instruction ),
++    .ss_sh            ( ss_sh            ),
++    .ss_di            ( ss_di            ),
++    .ss_do            ( ss_c2r           ),
++    .ss_safe          ( ss_safe          )
+ );
+ 
+ jt8051_alu u_alu(
+@@ -150,7 +167,10 @@ jt8051_regs u_regs(
+     .sp          ( sp          ),
+     .dptr        ( dptr        ),
+     .pc          ( pc          ),
+-    .cond        ( cond        )
++    .cond        ( cond        ),
++    .ss_sh       ( ss_sh       ),
++    .ss_di       ( ss_c2r      ),
++    .ss_do       ( ss_r2p      )
+ );
+ 
+ jt8051_periph u_periph(
+@@ -176,7 +196,10 @@ jt8051_periph u_periph(
+     .reti            ( reti            ),
+     .instruction_end ( instruction_end ),
+     .irq             ( irq             ),
+-    .irq_vec         ( irq_vec         )
++    .irq_vec         ( irq_vec         ),
++    .ss_sh           ( ss_sh           ),
++    .ss_di           ( ss_r2p          ),
++    .ss_do           ( ss_do           )
+ );
+ 
+ endmodule
+diff --git a/modules/jt8051/hdl/jt8051_ctrl.v b/modules/jt8051/hdl/jt8051_ctrl.v
+index 941a0c5..541af46 100644
+--- a/modules/jt8051/hdl/jt8051_ctrl.v
++++ b/modules/jt8051/hdl/jt8051_ctrl.v
+@@ -25,7 +25,12 @@ module jt8051_ctrl(
+     output            irq_take,
+     output            reti,
+     output            instruction_end,
+-    output reg        next_instruction
++    output reg        next_instruction,
++    // save states: uaddr, jsr_ret and irq_pending on the chain
++    input             ss_sh,
++    input      [15:0] ss_di,
++    output     [15:0] ss_do,
++    output            ss_safe
+ );
+ 
+ `include "jt8051_param.vh"
+@@ -38,6 +43,10 @@ reg          irq_pending;
+ 
+ assign irq_take = ni && irq_pending;
+ assign instruction_end = ni;
++wire [30:0] ss_st = { uaddr, jsr_ret, irq_pending };
++assign ss_do   = ss_st[15:0];
++assign ss_safe = !x_acc && src_sel!=CODE_SRC && src_sel!=RAM_SRC && src_sel!=DIRECT_SRC &&
++                 src_sel!=BITQ_SRC && src_sel!=X_SRC;
+ 
+ always @(posedge clk) begin
+     if (rst) begin
+@@ -45,6 +54,8 @@ always @(posedge clk) begin
+         jsr_ret          <= 0;
+         next_instruction <= 0;
+         irq_pending      <= 0;
++    end else if (ss_sh) begin
++        { uaddr, jsr_ret, irq_pending } <= { ss_di, ss_st[30:16] };
+     end else if (cen) begin
+         next_instruction <= 0;
+         if (irq) irq_pending <= 1;
+diff --git a/modules/jt8051/hdl/jt8051_periph.v b/modules/jt8051/hdl/jt8051_periph.v
+index 268f089..13f5b9b 100644
+--- a/modules/jt8051/hdl/jt8051_periph.v
++++ b/modules/jt8051/hdl/jt8051_periph.v
+@@ -24,7 +24,11 @@ module jt8051_periph(
+     input             reti,
+     input             instruction_end,
+     output            irq,
+-    output     [15:0] irq_vec
++    output     [15:0] irq_vec,
++    // save states: these and the serial port's on the chain
++    input             ss_sh,
++    input      [15:0] ss_di,
++    output     [15:0] ss_do
+ );
+ 
+ reg [ 7:0] p0, p1, p2, p3;
+@@ -44,6 +48,14 @@ wire       t0_edge, t1_edge;
+ wire [7:0] p3_pin_i;
+ wire       rxd_o, txd, ti_set, rx_valid, ri_set, rx_rb8;
+ wire [7:0] rx_data;
++// the chain: 151 bits here, 52 in the serial port; the padding that makes the
++// CPU's whole chain 368 is registers, so nothing that passes it is lost
++reg  [13:0] ss_pad;
++wire [15:0] ss_p2s;
++wire [164:0] ss_st = { p0, p1, p2, p3, pcon, tcon, tmod, tl0, tl1, th0, th1, scon, sbuf_rx, ie, ip,
++                       osc, service, irq_delay, service_low, irq_vec_hold, irq_vec_l, irq_sel_l,
++                       irq_high_l, t1_ovf, ss_pad };
++assign ss_p2s = ss_st[15:0];
+ reg  [15:0] irq_vec_now;
+ reg  [ 2:0] irq_sel_now;
+ 
+@@ -169,7 +181,11 @@ always @(posedge clk) begin
+         pcon<=0; tcon<=0; tmod<=0; tl0<=0; tl1<=0; th0<=0; th1<=0;
+         scon<=0; sbuf_rx<=0; ie<=0; ip<=0; osc<=0; service<=0; service_low<=0; irq_delay<=0;
+         irq_vec_hold<=0; irq_vec_l<=16'h0023; irq_sel_l<=SER_IRQ; irq_high_l<=0;
+-        int0_l<=1; int1_l<=1; p3_4_l<=1; p3_5_l<=1; t1_ovf<=0;
++        int0_l<=1; int1_l<=1; p3_4_l<=1; p3_5_l<=1; t1_ovf<=0; ss_pad<=0;
++    end else if (ss_sh) begin
++        { p0, p1, p2, p3, pcon, tcon, tmod, tl0, tl1, th0, th1, scon, sbuf_rx, ie, ip,
++          osc, service, irq_delay, service_low, irq_vec_hold, irq_vec_l, irq_sel_l,
++          irq_high_l, t1_ovf, ss_pad } <= { ss_di, ss_st[164:16] };
+     end else if (cen) begin
+         // Timers advance once per 12 oscillator periods.  Do not let this
+         // become a natural 4-bit (16-period) rollover: firmware relies on
+@@ -240,7 +256,9 @@ jt8051_serial u_serial(
+     .sbuf_we  ( sfr_we && sfr_addr==8'h99 ), .sbuf_din( sfr_din          ), .rxd      ( p3_i[0]              ),
+     .rxd_o    ( rxd_o                ), .txd      ( txd                  ), .ti_set   ( ti_set               ),
+     .rx_valid ( rx_valid             ), .ri_set   ( ri_set               ),
+-    .rx_data  ( rx_data              ), .rx_rb8   ( rx_rb8               )
++    .rx_data  ( rx_data              ), .rx_rb8   ( rx_rb8               ),
++    .ss_sh    ( ss_sh                ), .ss_di    ( ss_p2s               ),
++    .ss_do    ( ss_do                )
+ );
+ 
+ endmodule
+diff --git a/modules/jt8051/hdl/jt8051_regs.v b/modules/jt8051/hdl/jt8051_regs.v
+index 93fcc5e..e06d842 100644
+--- a/modules/jt8051/hdl/jt8051_regs.v
++++ b/modules/jt8051/hdl/jt8051_regs.v
+@@ -53,7 +53,11 @@ module jt8051_regs(
+     output reg [ 7:0] sp,
+     output reg [15:0] dptr,
+     output reg [15:0] pc,
+-    output reg        cond
++    output reg        cond,
++    // save states: all of them on the chain
++    input             ss_sh,
++    input      [15:0] ss_di,
++    output     [15:0] ss_do
+ );
+ 
+ `include "jt8051_param.vh"
+@@ -70,6 +74,8 @@ wire [ 6:0] ri_addr  = {2'b00,psw[4:3],2'b00,ir[0]};
+ wire [15:0] isr_pc;
+ wire        sfr_sel = addr8[7];
+ 
++wire [119:0] ss_st = { pc, dptr, a, b, psw, sp, ir, op1, op2, md, ea, lhs, rhs };
++assign ss_do     = ss_st[15:0];
+ assign sfr_latch = latch_read;
+ assign isr_pc    = pc-1'd1;
+ 
+@@ -182,6 +188,8 @@ always @(posedge clk) begin
+     if (rst) begin
+         a<=0; b<=0; psw<=0; sp<=8'h07; dptr<=0; pc<=0; ir<=0;
+         op1<=0; op2<=0; md<=0; ea<=0; lhs<=0; rhs<=0;
++    end else if (ss_sh) begin
++        { pc, dptr, a, b, psw, sp, ir, op1, op2, md, ea, lhs, rhs } <= { ss_di, ss_st[119:16] };
+     end else if (cen) begin
+         if ((wr || dst_we) && sfr_sel) begin
+             // Bit destinations carry only a boolean in src. Use the merged
+diff --git a/modules/jt8051/hdl/jt8051_serial.v b/modules/jt8051/hdl/jt8051_serial.v
+index f8b5d9f..f34b450 100644
+--- a/modules/jt8051/hdl/jt8051_serial.v
++++ b/modules/jt8051/hdl/jt8051_serial.v
+@@ -21,7 +21,11 @@ module jt8051_serial(
+     output reg        rx_valid,
+     output reg        ri_set,
+     output reg [ 7:0] rx_data,
+-    output reg        rx_rb8
++    output reg        rx_rb8,
++    // save states: all of it on the chain
++    input             ss_sh,
++    input      [15:0] ss_di,
++    output     [15:0] ss_do
+ );
+ 
+ reg        smod_div;
+@@ -29,6 +33,9 @@ reg [ 1:0] mode2_div;
+ reg [ 3:0] tx_sub, tx_bit, rx_sub, rx_bit;
+ reg [ 7:0] tx_data, rx_shift;
+ reg        tx_busy, rx_busy, rx8;
++wire [51:0] ss_st = { smod_div, mode2_div, tx_sub, tx_bit, rx_sub, rx_bit, tx_data, rx_shift,
++                      tx_busy, rx_busy, rx8, rxd_o, txd, ti_set, rx_valid, ri_set, rx_data, rx_rb8 };
++assign ss_do = ss_st[15:0];
+ wire [1:0] mode = scon[7:6];
+ // Mode 2 has a fixed fosc/64 baud rate (fosc/32 with SMOD).  Its 16x
+ // sampling clock is consequently fosc/4 (or fosc/2), independent of timers.
+@@ -44,6 +51,9 @@ always @(posedge clk) begin
+         smod_div<=0; mode2_div<=0; tx_sub<=0; tx_bit<=0; rx_sub<=0; rx_bit<=0;
+         tx_data<=0; rx_shift<=0; tx_busy<=0; rx_busy<=0; rx8<=0; rxd_o<=1; txd<=1;
+         ti_set<=0; rx_valid<=0; ri_set<=0; rx_data<=0; rx_rb8<=0;
++    end else if (ss_sh) begin
++        { smod_div, mode2_div, tx_sub, tx_bit, rx_sub, rx_bit, tx_data, rx_shift,
++          tx_busy, rx_busy, rx8, rxd_o, txd, ti_set, rx_valid, ri_set, rx_data, rx_rb8 } <= { ss_di, ss_st[51:16] };
+     end else if (cen) begin
+         ti_set   <= 0;
+         rx_valid <= 0;

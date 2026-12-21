@@ -17,6 +17,7 @@ module wrally_romport #(
 )(
     input  wire          clk,
     input  wire          rst,       // forgets the line (held until the ROM is loaded)
+    input  wire          flush,     // forgets it too, but leaves a request standing
 
     input  wire          cs,
     input  wire [AW:1]   line,      // word address of the wanted line, addr[2:1] == 0
@@ -52,6 +53,7 @@ always @(posedge clk) begin
             have    <= rom_addr;
             held    <= rom_dout;
         end
+        if (flush) valid <= 1'b0;
     end
 end
 

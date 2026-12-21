@@ -15,8 +15,9 @@
 # needs Go, not in the Docker image) is made into build/gen, and the files the
 # RTL reads with $readmem relative to the project directory -- jt8051.uc and
 # fx68k's microrom.mem and nanorom.mem -- are copied next to ap_core.qpf
-# (gitignored). jt6295 must carry the two fixes in tools/patches/ (applied by
-# tools/bootstrap.sh); without them the build refuses to start.
+# (gitignored). jt6295, jt8051 and fx68k must carry the patches in
+# tools/patches/ (applied by tools/bootstrap.sh): jt6295's two fixes, and the
+# save states' chains and port. Without them the build refuses to start.
 #
 # Generated files stay under build/ (the repo's rule): db/, incremental_db/
 # and output_files/ in the project directory are symlinks into
@@ -63,10 +64,11 @@ done
 
 # jt6295 as upstream has it stops a phrase a byte early and can take the
 # phrase header's last byte before the ROM has brought it: the core would ship
-# both bugs. Each patch must reverse cleanly, i.e. be in place.
-for p in "$repo"/tools/patches/jt6295-*.patch; do
-    git -C "$repo/third_party/jt6295" apply --reverse --check "$p" 2>/dev/null || {
-        echo "build.sh: $(basename "$p") is not applied to third_party/jt6295 (run tools/bootstrap.sh)" >&2; exit 1; }
+# both bugs. The save states' chains (jt6295, jt8051) and port (fx68k) are
+# patches too. Every stack must be in place.
+for n in jt6295 jtcores fx68k; do
+    "$repo/tools/patch_stack.sh" "$n" || {
+        echo "build.sh: tools/patches/$n-*.patch are not all applied to third_party/$n (run tools/bootstrap.sh)" >&2; exit 1; }
 done
 
 # ------------------------------------------------------------ one at a time

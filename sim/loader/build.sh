@@ -13,5 +13,6 @@ verilator --cc --exe --build -j 0 -O3 --x-assign fast --x-initial 0 \
   --top-module tb_loader --Mdir "$OBJ" -o tb_loader -CFLAGS -O2 \
   sim/loader/tb_loader.sv sim/loader/dcfifo.sv third_party/pocket-utils/ip/data_loader.sv \
   "${LOADER:-pocket/src/fpga/core/pocket_rom_loader.sv}" \
+  rtl/top/wrally_romsum.sv \
   rtl/mem/kaneko_sdram_x2.sv rtl/mem/kaneko_sdram.sv sim/mem/sdram_model.sv \
   sim/loader/tb_loader.cpp

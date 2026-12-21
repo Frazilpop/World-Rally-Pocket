@@ -24,6 +24,8 @@ module tb_loader #(
     output wire [15:0]  dl_data,
     output wire         rom_loaded,
     output wire         overflow,
+    output wire [31:0]  sum_words,      // wrally_romsum, a save state's sum
+    output wire [31:0]  sum,
     input  wire         rd_req,
     input  wire [AW:1]  rd_addr,
     output wire         rd_ack,
@@ -43,6 +45,11 @@ pocket_rom_loader #(.SDR_AW(AW)) u_loader (
     .wr_req(wr_req), .wr_addr(wr_addr), .wr_din(wr_din), .wr_be(wr_be), .wr_ack(wr_ack),
     .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data),
     .rom_loaded(rom_loaded), .overflow(overflow)
+);
+
+wrally_romsum u_sum (
+    .clk(clk), .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data),
+    .words(sum_words), .sum(sum)
 );
 
 // two ports, the fewest the controller takes; port 1 stands idle

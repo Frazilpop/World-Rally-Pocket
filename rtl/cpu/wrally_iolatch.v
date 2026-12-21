@@ -13,7 +13,10 @@ module wrally_iolatch (
     input  wire [3:0]  okibank_in,
     output reg  [3:0]  okibank,
 
-    output wire        flip_screen
+    output wire        flip_screen,
+
+    input  wire        ss_we,           // a save state's load: both latches
+    input  wire [11:0] ss_d
 );
     assign flip_screen = outlatch[5];
 
@@ -24,6 +27,7 @@ module wrally_iolatch (
         end else begin
             if (cs_outlatch) outlatch[outlatch_a] <= outlatch_d0;
             if (cs_okibank)  okibank <= okibank_in;
+            if (ss_we)       {outlatch, okibank} <= ss_d;
         end
     end
 endmodule

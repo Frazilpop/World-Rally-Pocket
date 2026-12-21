@@ -27,6 +27,23 @@ export TMPDIR="$PWD/build/tmp"
 # $readmem files, read relative to where tb_wrally runs (--gen-dir)
 cmp -s third_party/fx68k/hdl/microrom.mem build/gen/microrom.mem || cp third_party/fx68k/hdl/microrom.mem build/gen/
 cmp -s third_party/fx68k/hdl/nanorom.mem build/gen/nanorom.mem || cp third_party/fx68k/hdl/nanorom.mem build/gen/
+# fx68k: hdl/, the very text Quartus builds (board.qip), with the save states'
+# patch (tools/patches/fx68k-state.patch). Verilator wants its nanocode struct
+# packed, so a copy with that one change goes into build/; --noassert because
+# the ALU's `unique case` is not full in every state.
+F=third_party/fx68k/hdl
+mkdir -p build/fx68k
+sed 's/^typedef struct {/typedef struct packed {/' "$F/fx68k.sv" > build/fx68k/fx68k.sv
+# pocket_state.sv, the Pocket's side of the save states, as a model of its own
+# for --pocket: its two clocks are driven apart from the board's. Its time
+# limits are 20 and 50 ms in place of 2 and 5 s.
+verilator --cc --build -j 0 -O2 --x-assign fast --x-initial 0 -DSS_TIMEOUT_SHORT \
+  -Wno-fatal -Wno-lint -Wno-style --prefix Vbridge --top-module pocket_state -Mdir "$OBJ/bridge" \
+  -CFLAGS -O2 pocket/src/fpga/core/pocket_state.sv third_party/pocket-utils/ip/data_loader.sv \
+  sim/loader/dcfifo.sv pocket/src/fpga/apf/common.v > "$OBJ/bridge.log" 2>&1 ||
+  { grep -E '%Error' "$OBJ/bridge.log" | head -20; exit 1; }
+BR=(-CFLAGS "-I$PWD/$OBJ/bridge" "$PWD/$OBJ/bridge/Vbridge__ALL.a")
+[ "$OBJ/bridge/Vbridge__ALL.a" -nt "$OBJ/tb_wrally" ] && rm -f "$OBJ/tb_wrally"
 SDRG=()
 if [ "${SDR:-}" = real ]; then
   SO="${OBJ}_sdr"
@@ -39,12 +56,12 @@ fi
 if [ "${PIX:-mame}" = jlrh ]; then PIXG=(-GPIX_NUM=1 -GPIX_DEN=6 -GMCU_LAG=${MCU_LAG:-0})
 else PIXG=(-GPIX_NUM=6669 -GPIX_DEN=40000 -GIRQ_NUM=1 -GIRQ_DEN=200000 -GIRQ_FIRST=${IRQ_FIRST:-200003}
        -GMCU_LAG=${MCU_LAG:-0}); fi
-verilator --cc --exe --build -j 0 -O3 --x-assign fast --x-initial 0 \
+verilator --cc --exe --build -j 0 -O3 --x-assign fast --x-initial 0 --noassert \
   -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-TIMESCALEMOD \
   --top-module wrally_board --Mdir "$OBJ" -o tb_wrally \
   +incdir+build/gen/jt8051 \
-  "${PIXG[@]}" ${SDRG[@]+"${SDRG[@]}"} -CFLAGS -O2 "$@" \
-  rtl/top/wrally_board.sv rtl/mem/wrally_romport.sv \
+  "${PIXG[@]}" ${SDRG[@]+"${SDRG[@]}"} "${BR[@]}" -CFLAGS -O2 "$@" \
+  rtl/top/wrally_board.sv rtl/top/wrally_state.sv rtl/top/wrally_romsum.sv rtl/mem/wrally_romport.sv \
   rtl/cpu/wrally_main.v rtl/cpu/wrally_addr_decode.v rtl/cpu/wrally_cpu_clk.sv \
   rtl/cpu/wrally_vram_decrypt.v rtl/cpu/wrally_iolatch.v \
   rtl/io/wrally_inputs.v rtl/mcu/wrally_mcu.v \
@@ -57,5 +74,5 @@ verilator --cc --exe --build -j 0 -O3 --x-assign fast --x-initial 0 \
   rtl/video/wrally_tilemap.v rtl/video/wrally_tile_attr.v rtl/video/wrally_sprite_layer.v \
   rtl/video/wrally_sprite_engine.v rtl/video/wrally_palette.v \
   $JR/jtframe_dual_ram16.v $JR/jtframe_dual_ram.v $JR/jtframe_ram_rst.v $JR/jtframe_ram.v \
-  third_party/fx68k/hdl/verilator/*.sv \
+  build/fx68k/fx68k.sv $F/fx68kAlu.sv $F/uaddrPla.sv \
   sim/wrally/tb_wrally.cpp

@@ -64,6 +64,46 @@
 // board time paused from release, the dump written into the VRAM, the
 // palette, the sprite RAM and the vregs, and `frames` counted in video
 // frames; frame 3 on is the dump's picture, to set against its screen.png.
+// Save states, through the board's state window (rtl/top/wrally_state.sv), a
+// word every 20 clocks as the Pocket's bridge gives them:
+//   --state-save F FILE  asks for a clean point in frame F, reads the state
+//                        into FILE and lets the board go on
+//   --save-every N       (with --state-save) and again every N frames, FILE a
+//                        prefix: FILE_<frame>.sta; how long each took to find
+//                        its point is in saves.csv
+//   --state-load FILE    writes FILE into the board at frame --load-at (30)
+//                        and lets it go; the inputs go on from the frame the
+//                        state froze in
+//   --resave FILE        (with --state-load) reads the state back before the
+//                        let-go
+//   --measure-point      a line a frame on how often a clean point comes round
+//   --after N            run N frames after the let-go (300)
+//   --game N             the set, 0 wrally to 8 wrallyata, as the instance
+//                        JSON gives it (it is in the state's header)
+//   --pocket             both through pocket/src/fpga/core/pocket_state.sv,
+//                        the Pocket's side, with the bridge's clock and
+//                        commands: the file in pairs 80 clocks of clk_74a apart
+//                        (--pocket-period N; 75 is the bridge's fastest), a
+//                        pause of 40,000 after each 4 KB with the last pair
+//                        read again
+//   --pocket-reset       (with --state-load) the Pocket's reset over the file
+//                        until after it, as a wake has it
+//   --pocket-menu        the Pocket's menu open from the save's frame, the
+//                        save asked for 5 pictures later, until 10 after it has let go: the board paused, set
+//                        going for the save and paused again, as core_top.v
+//                        does it; the pictures of a paused board are left out
+//                        of --crc's
+//   --pocket-cut N       (with --state-load) the file stops after N bytes
+//   --pocket-noload      (with --state-load) and no Savestate Load comes
+// --crc writes what tools/pocket/state_compare.py sets side by side, the
+// frames frozen for a state left out: pics.txt, a line a picture, "<n>
+// <picture's CRC> <CRC of every clock of sound since the last>"; board.txt, a
+// line an IRQ 6, "<frame> <samples> <their CRC> <68000 accesses> <their CRC>"
+// since the last. A loaded run starts them again at its let-go, numbered on
+// from the state's (FILE.frame, written beside it); so does one that saves,
+// with --from-letgo, to be set beside it clock for clock.
+// The header's sum of the ROM is worked out here and put in the board's place
+// for it: only the ds5002 slot goes through the snoop.
 // --audio writes the board's sound (jt6295's sum times 16, MAME's level) at
 // jt6295's 48 kHz strobe as raw signed 16-bit little-endian mono, for
 // tools/pocket/match_audio.py against MAME's -wavwrite.
@@ -74,6 +114,7 @@
 #ifdef SDR_REAL
 #include "Vsdr_timing.h"
 #endif
+#include "Vbridge.h"
 
 #include <climits>
 #include <cstdio>
@@ -134,6 +175,11 @@ int main(int argc, char** argv) {
     bool data_only = false;
     unsigned dsw = 0xffdf;
     long long release = 0;
+    int save_frame = -1, save_every = 0, load_frame = 30, after_frames = 300, game = 0;
+    std::string save_path, load_path, resave_path;
+    bool pocket = false, p_reset = false, p_menu = false, p_noload = false, measure = false, crcs = false;
+    bool from_letgo = false;
+    long p_period = 80, p_cut = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--rom-lat") && i + 1 < argc)          rom_lat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--trace") && i + 1 < argc)       trace_path = absolute(argv[++i]);
@@ -150,6 +196,22 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--wlog") && i + 1 < argc)        wlog_path = absolute(argv[++i]);
         else if (!strcmp(argv[i], "--late-log") && i + 1 < argc)    late_path = absolute(argv[++i]);
         else if (!strcmp(argv[i], "--scene") && i + 1 < argc)       scene_dir = absolute(argv[++i]);
+        else if (!strcmp(argv[i], "--state-save") && i + 2 < argc) { save_frame = atoi(argv[++i]); save_path = absolute(argv[++i]); }
+        else if (!strcmp(argv[i], "--save-every") && i + 1 < argc)  save_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--state-load") && i + 1 < argc)  load_path = absolute(argv[++i]);
+        else if (!strcmp(argv[i], "--load-at") && i + 1 < argc)     load_frame = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--resave") && i + 1 < argc)      resave_path = absolute(argv[++i]);
+        else if (!strcmp(argv[i], "--after") && i + 1 < argc)       after_frames = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--game") && i + 1 < argc)        game = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--crc"))                         crcs = true;
+        else if (!strcmp(argv[i], "--measure-point"))               measure = true;
+        else if (!strcmp(argv[i], "--pocket"))                      pocket = true;
+        else if (!strcmp(argv[i], "--pocket-period") && i + 1 < argc) p_period = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--pocket-reset"))                p_reset = true;
+        else if (!strcmp(argv[i], "--from-letgo"))                  from_letgo = true;
+        else if (!strcmp(argv[i], "--pocket-menu"))                 p_menu = true;
+        else if (!strcmp(argv[i], "--pocket-cut") && i + 1 < argc)  p_cut = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--pocket-noload"))               p_noload = true;
         else if (!strcmp(argv[i], "--mem-dump") && i + 1 < argc) {
             std::string s = argv[++i];
             size_t p = 0;
@@ -210,12 +272,31 @@ int main(int argc, char** argv) {
     t->dsw = dsw;
     t->pause = 0;
     t->dl_wr = 0;
+    t->ss_rst = 1; t->game = game;
+    t->ss_save = 0; t->ss_go = 0; t->ss_rd = 0; t->ss_wr = 0; t->ss_addr = 0; t->ss_di = 0;
+
+    // The Pocket's side of the save states, a model of its own
+    Vbridge* br = nullptr;
+    if (pocket) {
+        br = new Vbridge;
+        br->clk_74a = 0; br->clk = 0; br->bridge_endian_little = 0; br->reset_n = 1; br->rom_loaded = 0;
+        br->bridge_rd = 0; br->bridge_wr = 0; br->savestate_start = 0; br->savestate_load = 0;
+        br->eval();
+    }
 
     uint64_t cyc = 0;
     // One 48 MHz clock
     auto tick = [&]() {
+        if (br) {
+            // each sees what the other's registers held before this edge
+            br->ss_status = t->ss_status; br->ss_loading = t->ss_loading; br->ss_refused = t->ss_refused; br->ss_do = t->ss_do;
+            t->ss_save = br->ss_save; t->ss_go = br->ss_go; t->ss_addr = br->ss_addr;
+            t->ss_rd = br->ss_rd; t->ss_wr = br->ss_wr; t->ss_di = br->ss_di;
+        }
         t->clk = 1; t->eval();
+        if (br) { br->clk = 1; br->eval(); }
         t->clk = 0; t->eval();
+        if (br) { br->clk = 0; br->eval(); }
         cyc++;
     };
 
@@ -303,6 +384,15 @@ int main(int argc, char** argv) {
     const bool scene = !scene_dir.empty();
     if (scene) t->pause = 1;
     t->rom_loaded = 1;
+    t->ss_rst = 0;
+    if (br) br->rom_loaded = 1;
+    {
+        // the image's words and sum, as wrally_romsum has them from the loader
+        uint32_t sum = 0, n = 0;
+        for (uint32_t w = 0; w < 0x280000; w++, n++) sum += (uint32_t)rom_word(w) * (2 * w + 1);
+        R.wrally_board__DOT__u_romsum__DOT__words = n;
+        R.wrally_board__DOT__u_romsum__DOT__sum = sum;
+    }
     if (scene) {
         auto load = [&](const char* name, int sel, int words) {
             std::vector<uint8_t> d(words * 2, 0);
@@ -463,9 +553,299 @@ int main(int argc, char** argv) {
     long spr_len = 0, spr_max = 0, spr_cut = 0, spr_cut_at = 512;
     long tm_late = 0, diag_cut = 0;      // the shell's overlay flags 12 and 11, as it counts them
 
-    while (frame < frames) {
+    // ------------------------------------------------------- save states
+    const int NW = 0x8000;        // the file, in words
+    std::vector<uint16_t> sbuf(NW, 0);
+    enum { W_IDLE, W_ASK, W_ASKWAIT, W_READ, W_GO, W_GOWAIT, W_WRITE, W_LGO, W_LWAIT, W_DONE } wst = W_IDLE;
+    int wk = 0, wc = 0;
+    bool reading_resave = false;
+    int froze_at = -1, froze_pic = 0;
+    if (!load_path.empty()) {
+        FILE* f = fopen(load_path.c_str(), "rb");
+        if (!f) { perror(load_path.c_str()); return 1; }
+        std::vector<uint8_t> b(NW * 2, 0);
+        size_t n = fread(b.data(), 1, b.size(), f);
+        fclose(f);
+        if (n != b.size()) fprintf(stderr, "state: %s is %zu bytes, not %d\n", load_path.c_str(), n, NW * 2);
+        for (int k = 0; k < NW; k++) sbuf[k] = (uint16_t)(b[2 * k] << 8 | b[2 * k + 1]);
+        f = fopen((load_path + ".frame").c_str(), "r");
+        if (f) { if (fscanf(f, "%d %d", &froze_at, &froze_pic) != 2) froze_at = -1; fclose(f); }
+    }
+    auto crc_add = [](uint32_t c, const uint8_t* p, size_t n) {
+        static uint32_t tab[256]; static bool made = false;
+        if (!made) {
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t v = i;
+                for (int k = 0; k < 8; k++) v = (v >> 1) ^ (0xEDB88320u & (0u - (v & 1)));
+                tab[i] = v;
+            }
+            made = true;
+        }
+        c = ~c;
+        for (size_t i = 0; i < n; i++) c = (c >> 8) ^ tab[(c ^ p[i]) & 0xff];
+        return ~c;
+    };
+    int vframe = 0, pic_n = 0, stop_frame = -1;
+    uint32_t pic_snd = 0, smp_crc = 0, bus_crc = 0;
+    long bus_n = 0, smp_n = 0;
+    FILE *fpics = nullptr, *fboard = nullptr;
+    auto open_crcs = [&]() {
+        if (fpics) fclose(fpics);
+        if (fboard) fclose(fboard);
+        fpics = fopen((outdir + "/pics.txt").c_str(), "w");
+        fboard = fopen((outdir + "/board.txt").c_str(), "w");
+    };
+    auto fresh_crcs = [&]() { pic_snd = smp_crc = bus_crc = 0; bus_n = smp_n = 0; };
+    if (crcs) open_crcs();
+    uint64_t ask_cyc = 0;
+    int save_no = 0;
+    FILE* saves = save_every ? fopen((outdir + "/saves.csv").c_str(), "w") : nullptr;
+    if (saves) fprintf(saves, "save,frame,clocks_to_freeze,line,dot,pc,mcu_pc,oki_busy\n");
+    auto write_state = [&](std::string path) {
+        if (save_every && !reading_resave) { char n[32]; snprintf(n, sizeof n, "_%05d.sta", frame); path += n; }
+        FILE* f = fopen(path.c_str(), "wb");
+        if (!f) { perror(path.c_str()); exit(1); }
+        for (int k = 0; k < NW; k++) { uint8_t b2[2] = { (uint8_t)(sbuf[k] >> 8), (uint8_t)sbuf[k] }; fwrite(b2, 1, 2, f); }
+        fclose(f);
+        unsigned pc = (unsigned)sbuf[0x62] << 16 | sbuf[0x63];
+        fprintf(stderr, "state: %s: froze in frame %d, line %u, dot %u, PC %06x%s, DS5002 PC %04x, OKI channels playing %d\n",
+                    path.c_str(), frame, sbuf[0x20], sbuf[0x21] & 0x3ff, pc, sbuf[0x68] ? " (STOP)" : "",
+                    (unsigned)R.wrally_board__DOT__dbg_x_pc, __builtin_popcount(sbuf[0x28] >> 8 & 15));
+        f = fopen((path + ".frame").c_str(), "w");
+        fprintf(f, "%d %d\n", frame, pic_n);
+        fclose(f);
+    };
+    auto let_go = [&]() {
+        fprintf(stderr, "state: let go at frame %d, clock %llu, %ld accesses traced (%ld the DS5002's)\n",
+                frame, (unsigned long long)cyc, traced, mtraced);
+        if (!load_path.empty()) {
+            if (froze_at >= 0) {
+                // the plan goes on from the frame the state froze in
+                plan_i = 0; p1v = p1v & 0x20;
+                t->p1 = p1v; t->coin = 0; t->start = 0; t->test = 0; t->service = 0;
+                frame = froze_at; pic_n = froze_pic;
+                apply_inputs(frame - 1);
+            }
+        }
+        if (!load_path.empty() || from_letgo) {
+            if (crcs) open_crcs();
+            fresh_crcs();
+        }
+        if (after_frames > 0) stop_frame = frame + after_frames;
+        wst = W_DONE;
+    };
+
+    // ---- --pocket: the bridge's side, on clk_74a
+    enum { P_IDLE, P_ACK, P_POLL, P_DELAY, P_READ, P_STALL, P_WRITE, P_LRESET, P_LACK, P_LPOLL, P_WAITGO, P_DONE } ps = P_IDLE;
+    const long FILE_BYTES = NW * 2, P_CHUNK = 4096, P_STALL_CLKS = 40000;
+    long pa = 0, pt = 0, pchunk_end = 0;
+    bool pfirst = true, p_resave = false, p_reset_n = true, p_letgo_seen = false;
+    double pphase = 0;
+    int menu_pics = 0, menu_after = 0;
+    bool pic_paused = false, go_again = false;
+    long black_clks = 0, abort_clks = 0;
+    long ms_clk = 0, ms_p = 0, ms_m = 0, ms_o = 0, ms_a = 0, ms_pm = 0, ms_po = 0, ms_mo = 0, ms_n = 0;
+    bool ms_hit = false;
+    std::vector<uint8_t> pfile;
+    auto p_clock = [&]() {
+        br->bridge_rd = 0; br->bridge_wr = 0;
+        switch (ps) {
+        case P_IDLE:
+            if (!save_path.empty() && load_path.empty() && (p_menu ? menu_pics > 5 : frame >= save_frame)) {
+                br->savestate_start = 1; ps = P_ACK; p_resave = false;
+                fprintf(stderr, "state: Savestate Start at frame %d\n", frame);
+            } else if (!load_path.empty() && vframe >= load_frame) {
+                pa = 0; pt = 0; pchunk_end = P_CHUNK;
+                if (p_reset) { p_reset_n = false; br->reset_n = 0; }
+                ps = P_WRITE;
+            }
+            break;
+        case P_ACK:
+            if (br->savestate_start_ack) { br->savestate_start = 0; ps = P_POLL; }
+            break;
+        case P_POLL:
+            if (br->savestate_start_err) { fprintf(stderr, "state: Savestate Start answered an error\n"); exit(1); }
+            if (br->savestate_start_ok) {
+                pfile.assign(FILE_BYTES, 0); pa = 0; pt = 0; pfirst = true; pchunk_end = P_CHUNK;
+                ps = P_DELAY;
+            }
+            break;
+        case P_DELAY:
+            if (++pt == 20000) { pt = 0; ps = P_READ; }
+            break;
+        case P_READ:
+            // a pair: its address, the bus's value a few clocks on (what the
+            // read before fetched), then this read's strobe
+            if (pt == 0) br->bridge_addr = 0x40000000 + pa;
+            if (pt == 4 && !pfirst) {
+                uint32_t d = br->bridge_rd_data; long o = pa - 4;
+                pfile[o] = d >> 24; pfile[o + 1] = d >> 16; pfile[o + 2] = d >> 8; pfile[o + 3] = d;
+            }
+            if (pt == 5) br->bridge_rd = 1;
+            if (++pt == p_period) {
+                pt = 0; pfirst = false;
+                if (pa >= FILE_BYTES) {
+                    for (int k = 0; k < NW; k++) sbuf[k] = (uint16_t)(pfile[2 * k] << 8 | pfile[2 * k + 1]);
+                    write_state(p_resave ? resave_path : save_path);
+                    ps = P_WAITGO;
+                }
+                else if (pa == pchunk_end) { ps = P_STALL; pt = 0; }
+                else pa += 4;
+            }
+            break;
+        case P_STALL:
+            // a chunk gone to the card: the next starts with the pair just read, again
+            if (++pt >= P_STALL_CLKS) { pt = 0; pfirst = true; pchunk_end += P_CHUNK; ps = P_READ; }
+            break;
+        case P_WRITE:
+            if (pt == 0) {
+                br->bridge_addr = 0x40000000 + pa;
+                br->bridge_wr_data = (uint32_t)(sbuf[pa / 2] << 16 | sbuf[pa / 2 + 1]);
+            }
+            if (pt == 5) br->bridge_wr = 1;
+            if (++pt == p_period) {
+                pt = 0; pa += 4;
+                if (pa == FILE_BYTES || (p_cut && pa >= p_cut)) {
+                    if (p_noload) { fprintf(stderr, "state: the file stopped at %ld bytes, no Savestate Load\n", pa); ps = P_DONE; }
+                    else { ps = p_reset ? P_LRESET : P_LACK; br->savestate_load = p_reset ? 0 : 1; }
+                }
+                else if (pa == pchunk_end) { pchunk_end += P_CHUNK; pt = -P_STALL_CLKS; }
+            }
+            break;
+        case P_LRESET:
+            // the Pocket's reset let go before Savestate Load
+            if (++pt == 2000) { p_reset_n = true; br->reset_n = 1; }
+            if (pt == 4000) { pt = 0; br->savestate_load = 1; ps = P_LACK; }
+            break;
+        case P_LACK:
+            if (br->savestate_load_ack) { br->savestate_load = 0; ps = P_LPOLL; }
+            break;
+        case P_LPOLL:
+            if (br->savestate_load_err) {
+                fprintf(stderr, "state: Savestate Load answered an error (%s)\n", br->abort_rst ? "the game starts again" : "the game goes on");
+                ps = P_DONE;
+            } else if (br->savestate_load_ok) {
+                if (!resave_path.empty()) { br->savestate_start = 1; ps = P_ACK; p_resave = true; }
+                else ps = P_WAITGO;
+            }
+            break;
+        default: break;
+        }
+        br->clk_74a = 1; br->eval();
+        br->clk_74a = 0; br->eval();
+    };
+
+    while (frame < frames && (stop_frame < 0 || frame < stop_frame)) {
+        if (br) {
+            for (pphase += 74.25 / 48.0; pphase >= 1; pphase -= 1) p_clock();
+            // the board's resets as core_top makes them
+            bool hold = br->hold_reset, ab = br->abort_rst;
+            t->rst = (!p_reset_n && !hold) || ab;
+            t->ss_rst = ab;
+            if (t->rst) { t->rom_loaded = 0; go_again = true; }
+            else if (hold) { t->rom_loaded = 1; go_again = false; }
+            black_clks += br->load_blank; abort_clks += ab;
+            if (ps == P_WAITGO && t->ss_status == 0 && !p_letgo_seen && !br->pause_lift) { p_letgo_seen = true; let_go(); ps = P_DONE; }
+        }
+        // ---- the state window, a clock at a time
+        if (!br) {
+            t->ss_save = 0; t->ss_go = 0; t->ss_rd = 0; t->ss_wr = 0;
+            switch (wst) {
+            case W_IDLE:
+                if (!save_path.empty() && load_path.empty() && frame >= save_frame) { wst = W_ASK; ask_cyc = cyc; reading_resave = false; }
+                else if (!load_path.empty() && vframe >= load_frame) { wst = W_WRITE; wk = 0; wc = 0; }
+                break;
+            case W_ASK:
+                t->ss_save = 1; wc = 0; wst = W_ASKWAIT; break;
+            case W_ASKWAIT:
+                if (++wc < 3) break;
+                if (t->ss_status == 3) { fprintf(stderr, "state: the save found no point (error)\n"); return 1; }
+                if (t->ss_status == 2) {
+                    if (saves) {
+                        fprintf(saves, "%d,%d,%llu,", save_no, frame, (unsigned long long)(cyc - ask_cyc));
+                    }
+                    wst = W_READ; wk = 0; wc = 0;
+                }
+                break;
+            case W_READ:
+                if (wc == 0) {
+                    if (wk > 0) sbuf[wk - 1] = t->ss_do;
+                    if (wk == NW) {
+                        if (saves) {
+                            fprintf(saves, "%u,%u,%04x%04x,%04x,%d\n", sbuf[0x20], sbuf[0x21] & 0x3ff, sbuf[0x62], sbuf[0x63],
+                                    (unsigned)R.wrally_board__DOT__dbg_x_pc, __builtin_popcount(sbuf[0x28] >> 8 & 15));
+                            fflush(saves);
+                        }
+                        write_state(reading_resave ? resave_path : save_path);
+                        save_no++;
+                        if (t->ss_status == 3) { fprintf(stderr, "state: error while reading\n"); return 1; }
+                        wst = W_GO; break;
+                    }
+                    t->ss_addr = wk; t->ss_rd = 1;
+                }
+                if (++wc == 20) { wc = 0; wk++; }
+                break;
+            case W_GO:
+                t->ss_go = 1; wc = 0; wst = W_GOWAIT; break;
+            case W_GOWAIT:
+                if (++wc < 4) break;
+                if (t->ss_status == 3) { fprintf(stderr, "state: error at the let-go\n"); return 1; }
+                if (t->ss_status == 0) {
+                    if (save_every) { save_frame = frame + save_every; wst = W_IDLE; }
+                    else let_go();
+                }
+                break;
+            case W_WRITE:
+                if (wc == 0) {
+                    if (wk == 20 && !t->ss_loading) {
+                        fprintf(stderr, "state: %s refused%s; the game goes on\n", load_path.c_str(), t->ss_refused ? " (header)" : "");
+                        wst = W_DONE; break;
+                    }
+                    if (wk == NW) { wst = W_LGO; wc = 0; break; }
+                    t->ss_addr = wk; t->ss_di = sbuf[wk]; t->ss_wr = 1;
+                }
+                if (++wc == 20) { wc = 0; wk++; }
+                break;
+            case W_LGO:
+                if (++wc < 20) break;
+                t->ss_go = 1; wc = 0; wst = W_LWAIT; break;
+            case W_LWAIT:
+                if (++wc < 4) break;
+                if (t->ss_status == 3) { fprintf(stderr, "state: the load failed (error)\n"); return 1; }
+                if (!resave_path.empty() && !reading_resave && t->ss_status == 2) { reading_resave = true; wst = W_ASK; break; }
+                if (t->ss_status == 0) let_go();
+                break;
+            default: break;
+            }
+        }
         serve_rom();
+        const bool frozen_before = t->ss_frozen;
         tick();
+        if (measure) {
+            // how the parts of a save's clean point fall, in its window
+            int v = R.wrally_board__DOT__dbg_vcnt, b = R.wrally_board__DOT__dbg_ss;
+            if (v >= 234 && v < 257) {
+                ms_clk++; ms_p += b & 1; ms_m += b >> 1 & 1; ms_o += b >> 2 & 1; ms_a += b >> 4 & 1;
+                ms_pm += (b & 3) == 3; ms_po += (b & 5) == 5; ms_mo += (b & 6) == 6;
+                bool hit = (b & 7) == 7;
+                if (hit && !ms_hit) ms_n++;
+                ms_hit = hit;
+            } else if (v == 257 && ms_clk) {
+                fprintf(stderr, "point: frame %d: of %ld clocks 68000 %ld (started %ld) DS5002 %ld OKI %ld, two of them %ld %ld %ld, all %ld times\n",
+                        frame, ms_clk, ms_p, ms_a, ms_m, ms_o, ms_pm, ms_po, ms_mo, ms_n);
+                ms_clk = ms_p = ms_m = ms_o = ms_a = ms_pm = ms_po = ms_mo = ms_n = 0;
+            }
+        }
+        // player 1's gear as core_top.v keeps it: a load sets it
+        if (t->gear_we) {
+            if (t->gear_d) p1v |= 0x20; else p1v &= ~0x20;
+            t->p1 = p1v;
+        }
+        if (fpics && !t->ss_frozen && !(t->pause && p_menu)) {
+            uint8_t b2[2] = { (uint8_t)t->snd, (uint8_t)(t->snd >> 8) };
+            pic_snd = crc_add(pic_snd, b2, 2);
+            if (t->snd_sample) { smp_crc = crc_add(smp_crc, b2, 2); smp_n++; }
+        }
         // ---- the sprite engine's line
         if (R.wrally_board__DOT__dbg_spr_start) {
             if (R.wrally_board__DOT__dbg_spr_busy) {
@@ -484,7 +864,15 @@ int main(int argc, char** argv) {
         if (frame >= 2) { tm_late += t->diag_tm_ovr; diag_cut += t->diag_spr_cut; }
         const bool vb_rise = R.wrally_board__DOT__dbg_vbirq && !vb_prev;   // high for a pixel
         vb_prev = R.wrally_board__DOT__dbg_vbirq;
-        if (!scene && vb_rise) {
+        // core_top.v's board_go: a board out of its reset starts at a vblank
+        if (go_again && vb_rise && !t->rst) { t->rom_loaded = 1; go_again = false; }
+        if (p_menu && br && vb_rise && load_path.empty()) {
+            // core_top.v's pause_b: the menu open and no save or load under way
+            if (frame >= save_frame && menu_pics >= 0) menu_pics++;
+            if (p_letgo_seen && ++menu_after > 10) menu_pics = -1;
+            t->pause = menu_pics > 0 && !br->pause_lift;
+        }
+        else if (!scene && vb_rise) {
             if (t->pause && --pause_left <= 0) t->pause = 0;
             else if (!t->pause && pause_want > 0) {
                 t->pause = 1; pause_left = pause_want; pause_want = 0; pauses++;
@@ -509,8 +897,14 @@ int main(int argc, char** argv) {
                 c_data = c_rd ? R.wrally_board__DOT__dbg_din : R.wrally_board__DOT__dbg_dout;
                 c_dec  = R.wrally_board__DOT__dbg_vdec;
             }
+            if (t->ss_frozen || frozen_before) as = as_prev = false;     // the state's own cycles
             if (!as && as_prev) {
                 bus_cycles++;
+                if (fboard && c_mask) {
+                    uint8_t b8[8] = { (uint8_t)c_addr, (uint8_t)(c_addr >> 8), (uint8_t)(c_addr >> 16), (uint8_t)c_rd,
+                                      (uint8_t)(c_data & c_mask), (uint8_t)((c_data & c_mask) >> 8), (uint8_t)c_mask, (uint8_t)(c_mask >> 8) };
+                    bus_crc = crc_add(bus_crc, b8, 8); bus_n++;
+                }
                 uint32_t stored = 0;
                 if (!c_rd && c_mask) {
                     std::vector<uint16_t>* m = nullptr; uint32_t i = 0, d = c_data;
@@ -578,6 +972,8 @@ int main(int argc, char** argv) {
                 if (frame % 10 == 0)
                     fprintf(stderr, "frame %d of %d  (%ld accesses traced)\n", frame, frames, traced);
                 frame++;
+                if (fboard) fprintf(fboard, "%d %ld %08x %ld %08x\n", frame, smp_n, smp_crc, bus_n, bus_crc);
+                smp_crc = bus_crc = 0; smp_n = bus_n = 0;
                 apply_inputs(frame - 1);
             }
             irq_prev = irq;
@@ -587,6 +983,7 @@ int main(int argc, char** argv) {
         if (t->ce_pix) {
             int hb = t->hblank, vb = t->vblank;
             if (!hb && !vb) {
+                if (!x && !y) pic_paused = t->pause && p_menu;
                 if (x < W && y < H) {
                     uint8_t* px = &img[(y * W + x) * 3];
                     px[0] = t->r;
@@ -597,6 +994,11 @@ int main(int argc, char** argv) {
             }
             if (hb && !prev_hb && !vb) { y++; x = 0; }
             if (vb && !prev_vb) {
+                vframe++;
+                if (!t->ss_frozen && !pic_paused) {
+                    if (fpics) fprintf(fpics, "%d %08x %08x\n", pic_n, crc_add(0, img.data(), img.size()), pic_snd);
+                    pic_n++; pic_snd = 0;
+                }
 #ifdef SDR_REAL
                 rb_want = true;
 #endif
@@ -615,6 +1017,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (fpics) fclose(fpics);
+    if (fboard) fclose(fboard);
+    if (saves) { fclose(saves); fprintf(stderr, "state: %d saves\n", save_no); }
+    if (br) fprintf(stderr, "bridge: %ld clocks black for a load, %ld of the failed load's reset\n", black_clks, abort_clks);
     if (trace) fclose(trace);
     if (mtrace) fclose(mtrace);
     if (ticks) fclose(ticks);

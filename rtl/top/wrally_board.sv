@@ -90,7 +90,25 @@ module wrally_board #(
     output wire [11:0] diag_owed,
     output wire        diag_irq,
     output wire        diag_spr_cut,
-    output wire        diag_tm_ovr
+    output wire        diag_tm_ovr,
+
+    // Save states: the window (rtl/top/wrally_state.sv). ss_rst resets the
+    // engine, and only it: power-up, until the ROM is in (the ROM, not
+    // rom_loaded above, which the shell holds to a vblank), and after a load
+    // that failed. Player 1's gear is the shell's toggle and belongs to the
+    // state: it goes out as p1[5] stands and comes back on gear_we.
+    input  wire        ss_rst,
+    input  wire [3:0]  game,
+    input  wire        ss_save, ss_go,
+    output wire [1:0]  ss_status,
+    output wire        ss_loading, ss_refused,
+    input  wire [14:0] ss_addr,
+    input  wire        ss_rd,
+    output wire [15:0] ss_do,
+    input  wire        ss_wr,
+    input  wire [15:0] ss_di,
+    output wire        ss_frozen,      // board time stands still for a state
+    output wire        gear_we, gear_d
 );
 
 // SDRAM regions, word addresses
@@ -101,6 +119,14 @@ localparam [SDR_AW:1] W_GFX     = SDR_AW'(25'h0180000);    // byte 0x0300000
 
 // ================================================================ resets
 wire cpu_rst = rst | ~rom_loaded;
+
+// ================================================================ save states
+// The wires between wrally_state and the board; the engine is at the end.
+wire        ss_stop, ss_hold, ss_freeze, ss_cinval, ss_park68, ss_parkdisp68, ss_rst68, ss_run68;
+wire        aux_we;
+wire [3:0]  aux_i;
+wire [15:0] aux_d;
+assign ss_frozen = ss_freeze;
 
 // ================================================================ clocks
 reg [31:0] pix_acc = 32'd0;
@@ -134,6 +160,7 @@ wire mcu_cen = cpu_tick & mcu_lag == 8'd0;
 reg  [3:0]  oki_div = 4'd0;
 always @(posedge clk) begin
     if (cpu_rst)       oki_div <= 4'd0;
+    else if (aux_we && aux_i == 4'd6) oki_div <= aux_d[3:0];
     else if (cpu_tick) oki_div <= oki_div == 4'd11 ? 4'd0 : oki_div + 4'd1;
 end
 wire oki_cen = cpu_tick & oki_div == 4'd0;
@@ -174,6 +201,9 @@ always @(posedge clk) begin
         if (cpu_lost && !(cpu_tick && irq_two)) begin
             if (irq_lost != 16'hffff) irq_lost <= irq_lost + 16'd1;
         end else if (!cpu_lost && cpu_tick && irq_two) irq_lost <= irq_lost - 16'd1;
+        if (aux_we && aux_i == 4'd2) irq_acc[31:16] <= aux_d;
+        if (aux_we && aux_i == 4'd3) begin irq_acc[15:0] <= aux_d; irq_run <= 1'b1; end
+        if (aux_we && aux_i == 4'd4) irq_lost <= aux_d;
     end
 end
 
@@ -195,7 +225,7 @@ wire        main_cs, main_ok;
 wire [19:1] main_addr;
 wire [63:0] main_line;
 wrally_romport #(.AW(SDR_AW)) u_rp_main (
-    .clk(clk), .rst(cpu_rst),
+    .clk(clk), .rst(cpu_rst), .flush(ss_cinval),
     .cs(main_cs), .line(W_MAINCPU + {main_addr[19:3], 2'b00}),
     .ok(main_ok), .data(main_line),
     .rom_req(rom_req[0]), .rom_addr(rom_addr[0]), .rom_ack(rom_ack[0]), .rom_dout(rom_dout[0])
@@ -219,22 +249,22 @@ wire        oki_ok;
 wire [63:0] oki_line;
 
 wrally_romport #(.AW(SDR_AW)) u_rp_tm0 (
-    .clk(clk), .rst(cpu_rst),
+    .clk(clk), .rst(cpu_rst), .flush(1'b0),
     .cs(1'b1), .line(gfx_line(tm0_a)), .ok(tm0_ok), .data(tm0_line),
     .rom_req(rom_req[1]), .rom_addr(rom_addr[1]), .rom_ack(rom_ack[1]), .rom_dout(rom_dout[1])
 );
 wrally_romport #(.AW(SDR_AW)) u_rp_tm1 (
-    .clk(clk), .rst(cpu_rst),
+    .clk(clk), .rst(cpu_rst), .flush(1'b0),
     .cs(1'b1), .line(gfx_line(tm1_a)), .ok(tm1_ok), .data(tm1_line),
     .rom_req(rom_req[2]), .rom_addr(rom_addr[2]), .rom_ack(rom_ack[2]), .rom_dout(rom_dout[2])
 );
 wrally_romport #(.AW(SDR_AW)) u_rp_spr (
-    .clk(clk), .rst(cpu_rst),
+    .clk(clk), .rst(cpu_rst), .flush(1'b0),
     .cs(1'b1), .line(gfx_line(spr_ra)), .ok(spr_ok), .data(spr_line),
     .rom_req(rom_req[3]), .rom_addr(rom_addr[3]), .rom_ack(rom_ack[3]), .rom_dout(rom_dout[3])
 );
 wrally_romport #(.AW(SDR_AW)) u_rp_oki (
-    .clk(clk), .rst(cpu_rst),
+    .clk(clk), .rst(cpu_rst), .flush(1'b0),
     .cs(1'b1), .line(W_OKI + {oki_ra[19:3], 2'b00}), .ok(oki_ok), .data(oki_line),
     .rom_req(rom_req[4]), .rom_addr(rom_addr[4]), .rom_ack(rom_ack[4]), .rom_dout(rom_dout[4])
 );
@@ -272,6 +302,27 @@ wire [15:0] cpu_vram_rd, cpu_pal_rd, cpu_spr_rd;
 wire [15:0] vreg0, vreg1, vreg2, vreg3;
 wire signed [13:0] snd14;
 
+// the engine's side of the 68000, the DS5002 and the OKI
+wire        fx_point, fx_atstart, fx_atdisp, fx_busidle, fx_regwe;
+wire        fx_srwe, fx_miscwe, fx_grpwe, fx_clkwe, ss_vec, ss_cpu_asn, ss_cpu_vec3, ss_cpu_ipl6;
+wire [9:0]  fx_uaddr;
+wire [4:0]  fx_rega;
+wire [31:0] fx_regq, fx_pc, fx_regd, ss_vec_sp, ss_vec_pc;
+wire [15:0] fx_sr, fx_misc, fx_grpdisp, fx_clk, fx_srd, fx_miscd, fx_grpd, fx_clkd;
+wire        ss_bus, ss_as, ss_rw;
+wire [23:1] ss_a;
+wire [15:0] ss_d, ss_bus_q, ss_lat_q, ss_vdw_q, ss_vde_q, ss_vdd_q;
+wire [5:0]  ss_acc_q;
+wire        mcu_safe, mcu_sh, mcu_ram, mcu_ram_we;
+wire [15:0] mcu_di, mcu_do;
+wire [6:0]  mcu_ram_a;
+wire [7:0]  mcu_ram_d, mcu_ram_q;
+wire        oki_clr, oki_quiet, oki_ctl_quiet, oki_scan, oki_gsh, oki_gi, oki_go;
+wire [13:0] oki_q;
+wire [15:0] oki_tq;
+reg  [11:0] aux_credit;          // word 5, until word 6 brings the rest of board time's place
+always @(posedge clk) if (aux_we && aux_i == 4'd5) aux_credit <= aux_d[11:0];
+
 wrally_main u_main (
     .clk(clk), .rst(cpu_rst), .game_run(~pause), .oki_cen(oki_cen),
     .vblank_irq(board_irq),
@@ -285,8 +336,30 @@ wrally_main u_main (
     .vmem_vram_rdata(cpu_vram_rd), .vmem_pal_rdata(cpu_pal_rd), .vmem_spr_rdata(cpu_spr_rd),
     .vreg0(vreg0), .vreg1(vreg1), .vreg2(vreg2), .vreg3(vreg3),
     .sound(snd14), .snd_sample(snd_sample),
-    .cpu_tick(cpu_tick), .cpu_hold(1'b0), .mcu_cen(mcu_cen), .cpu_owed(diag_owed), .cpu_lost(cpu_lost),
-    .mcu_dl_addr(dsr_dl_addr), .mcu_dl_data(dsr_dl_data), .mcu_dl_we(dsr_dl_we)
+    .cpu_tick(cpu_tick), .cpu_hold(ss_hold), .mcu_cen(mcu_cen), .cpu_owed(diag_owed), .cpu_lost(cpu_lost),
+    .mcu_dl_addr(dsr_dl_addr), .mcu_dl_data(dsr_dl_data), .mcu_dl_we(dsr_dl_we),
+
+    .ss_stop(ss_stop), .ss_freeze(ss_freeze), .ss_run68(ss_run68), .ss_park68(ss_park68),
+    .ss_parkdisp68(ss_parkdisp68), .ss_rst68(ss_rst68),
+    .fx_point(fx_point), .fx_atstart(fx_atstart), .fx_atdisp(fx_atdisp), .fx_busidle(fx_busidle),
+    .fx_uaddr(fx_uaddr), .fx_regq(fx_regq), .fx_pc(fx_pc),
+    .fx_sr(fx_sr), .fx_misc(fx_misc), .fx_grpdisp(fx_grpdisp), .fx_clk(fx_clk),
+    .fx_rega(fx_rega), .fx_regwe(fx_regwe), .fx_regd(fx_regd),
+    .fx_srwe(fx_srwe), .fx_miscwe(fx_miscwe), .fx_grpwe(fx_grpwe), .fx_clkwe(fx_clkwe),
+    .fx_srd(fx_srd), .fx_miscd(fx_miscd), .fx_grpd(fx_grpd), .fx_clkd(fx_clkd),
+    .ss_vec(ss_vec), .ss_vec_sp(ss_vec_sp), .ss_vec_pc(ss_vec_pc),
+    .ss_cpu_asn(ss_cpu_asn), .ss_cpu_vec3(ss_cpu_vec3), .ss_cpu_ipl6(ss_cpu_ipl6),
+    .ss_bus(ss_bus), .ss_as(ss_as), .ss_rw(ss_rw), .ss_a(ss_a), .ss_d(ss_d), .ss_bus_q(ss_bus_q),
+    .ss_aux_we({4{aux_we}} & {aux_i == 4'd12, aux_i == 4'd11, aux_i == 4'd10, aux_i == 4'd7}),
+    .ss_aux_d(aux_d),
+    .ss_lat_q(ss_lat_q), .ss_vdw_q(ss_vdw_q), .ss_vde_q(ss_vde_q), .ss_vdd_q(ss_vdd_q),
+    .ss_clkw(aux_we && aux_i == 4'd6), .ss_acc_d(aux_d[13:8]), .ss_credit_d(aux_credit), .ss_acc_q(ss_acc_q),
+    .mcu_safe(mcu_safe), .mcu_sh(mcu_sh), .mcu_di(mcu_di), .mcu_do(mcu_do),
+    .mcu_ram(mcu_ram), .mcu_ram_we(mcu_ram_we), .mcu_ram_a(mcu_ram_a), .mcu_ram_d(mcu_ram_d), .mcu_ram_q(mcu_ram_q),
+    .oki_clr(oki_clr), .oki_quiet(oki_quiet), .oki_ctl_quiet(oki_ctl_quiet),
+    .oki_we(aux_we && aux_i == 4'd8), .oki_twe(aux_we && aux_i == 4'd9), .oki_d(aux_d),
+    .oki_q(oki_q), .oki_tq(oki_tq),
+    .oki_scan(oki_scan), .oki_gsh(oki_gsh), .oki_gi(oki_gi), .oki_go(oki_go)
 );
 
 // MAME's level: a voice's 12-bit signal at full volume is full scale over
@@ -320,6 +393,8 @@ wrally_vmem u_vmem (
 
 // The video's own vblank IRQ is left unused: IRQ 6 is board time's (above).
 wire vblank_irq;
+wire [9:0] hcnt;
+wire [8:0] vcnt;
 wrally_video_top u_video (
     .clk(clk), .clk96(clk), .rst(rst), .ce_pix(ce_pix),
     .vreg_l0y(vreg0), .vreg_l0x(vreg1), .vreg_l1y(vreg2), .vreg_l1x(vreg3),
@@ -334,9 +409,60 @@ wrally_video_top u_video (
     .spr_gfx_ok(spr_ok), .spr_en(1'b1),
     .vga_r(r), .vga_g(g), .vga_b(b),
     .hsync(hs), .vsync(vs), .hblank(hblank), .vblank(vblank), .de(),
-    .ce_pix_o(), .vblank_irq(vblank_irq), .spr_cut(diag_spr_cut), .tm_late(diag_tm_ovr)
+    .ce_pix_o(), .vblank_irq(vblank_irq), .spr_cut(diag_spr_cut), .tm_late(diag_tm_ovr),
+    .hpos_o(hcnt), .vpos_o(vcnt)
 );
 assign diag_irq = board_irq;
+
+// ================================================================ save states
+wire [31:0] rom_words, rom_sum;
+wrally_romsum u_romsum (
+    .clk(clk), .dl_wr(dl_wr), .dl_addr(dl_addr), .dl_data(dl_data),
+    .words(rom_words), .sum(rom_sum)
+);
+
+// The board's words of the file (0x40): 0 and 1, the raster's place, are the
+// engine's own.
+wire [223:0] aux_q = {
+    15'd0, p1[5],                           // 13 player 1's gear
+    ss_vdd_q, ss_vde_q, ss_vdw_q,           // 12, 11, 10 the VRAM decryption's last write
+    oki_tq,                                 // 9  jt6295's sample counters
+    2'd0, oki_q,                            // 8  the OKI's queue logic
+    ss_lat_q,                               // 7  the LS259, the OKI's bank, the IRQ
+    2'd0, ss_acc_q, 4'd0, oki_div,          // 6  board time's /4, the OKI's /12
+    4'd0, diag_owed,                        // 5  the ticks board time owes
+    irq_lost,                               // 4
+    irq_acc[15:0], irq_acc[31:16],          // 3, 2 IRQ 6's count
+    32'd0
+};
+assign gear_we = aux_we && aux_i == 4'd13;
+assign gear_d  = aux_d[0];
+
+wrally_state u_state (
+    .clk(clk), .rst(ss_rst), .game(game),
+    .ss_save(ss_save), .ss_go(ss_go), .ss_status(ss_status),
+    .ss_loading(ss_loading), .ss_refused(ss_refused),
+    .ss_addr(ss_addr), .ss_rd(ss_rd), .ss_do(ss_do), .ss_wr(ss_wr), .ss_di(ss_di),
+    .rom_words(rom_words), .rom_sum(rom_sum),
+    .ce_pix(ce_pix), .vcnt(vcnt), .hcnt(hcnt),
+    .paused(pause), .irq_run(irq_run),
+    .ss_stop(ss_stop), .ss_hold(ss_hold), .ss_freeze(ss_freeze), .ss_cinval(ss_cinval),
+    .ss_park68(ss_park68), .ss_parkdisp68(ss_parkdisp68), .ss_rst68(ss_rst68), .ss_run68(ss_run68),
+    .fx_point(fx_point), .fx_atstart(fx_atstart), .fx_atdisp(fx_atdisp), .fx_busidle(fx_busidle),
+    .fx_uaddr(fx_uaddr), .fx_regq(fx_regq), .fx_pc(fx_pc),
+    .fx_sr(fx_sr), .fx_misc(fx_misc), .fx_grpdisp(fx_grpdisp), .fx_clk(fx_clk),
+    .fx_rega(fx_rega), .fx_regwe(fx_regwe), .fx_regd(fx_regd),
+    .fx_srwe(fx_srwe), .fx_miscwe(fx_miscwe), .fx_grpwe(fx_grpwe), .fx_clkwe(fx_clkwe),
+    .fx_srd(fx_srd), .fx_miscd(fx_miscd), .fx_grpd(fx_grpd), .fx_clkd(fx_clkd),
+    .ss_vec(ss_vec), .ss_vec_sp(ss_vec_sp), .ss_vec_pc(ss_vec_pc),
+    .cpu_asn(ss_cpu_asn), .cpu_vec3(ss_cpu_vec3), .cpu_ipl6(ss_cpu_ipl6),
+    .mcu_safe(mcu_safe), .mcu_sh(mcu_sh), .mcu_di(mcu_di), .mcu_do(mcu_do),
+    .mcu_ram(mcu_ram), .mcu_ram_we(mcu_ram_we), .mcu_ram_a(mcu_ram_a), .mcu_ram_d(mcu_ram_d), .mcu_ram_q(mcu_ram_q),
+    .oki_quiet(oki_quiet), .oki_ctl_quiet(oki_ctl_quiet), .oki_clr(oki_clr),
+    .oki_scan(oki_scan), .oki_gsh(oki_gsh), .oki_gi(oki_gi), .oki_go(oki_go),
+    .ss_bus(ss_bus), .ss_as(ss_as), .ss_a(ss_a), .ss_d(ss_d), .ss_rw(ss_rw), .bus_q(ss_bus_q),
+    .aux_q(aux_q), .aux_we(aux_we), .aux_i(aux_i), .aux_d(aux_d)
+);
 
 // ================================================================ harness probes
 // Read by sim/wrally/tb_wrally.cpp for the bus traces; nothing uses them.
@@ -362,6 +488,7 @@ wire        dbg_x_take /*verilator public_flat_rd*/ = u_main.mcu_cen && u_main.u
 wire [15:0] dbg_x_pc   /*verilator public_flat_rd*/ = u_main.u_mcu.core_rom_adr;
 wire        dbg_cen    /*verilator public_flat_rd*/ = cpu_tick;
 wire        dbg_lost   /*verilator public_flat_rd*/ = cpu_lost;
+wire [4:0]  dbg_ss     /*verilator public_flat_rd*/ = {fx_atstart, irq_run, oki_quiet, mcu_safe, fx_point};   // a save's clean point
 wire [9:0]  dbg_hcnt   /*verilator public_flat_rd*/ = u_video.u_timing.hcnt;
 wire [8:0]  dbg_vcnt   /*verilator public_flat_rd*/ = u_video.u_timing.vcnt;
 wire        dbg_spr_start /*verilator public_flat_rd*/ = u_video.u_spr.start;

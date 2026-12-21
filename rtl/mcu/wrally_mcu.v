@@ -31,7 +31,20 @@ module wrally_mcu (
     output wire        xdata_wr,
     output wire [15:0] xdata_addr,
     output wire [ 7:0] xdata_dout,
-    input  wire [ 7:0] xdata_din
+    input  wire [ 7:0] xdata_din,
+
+    // Save states (wrally_state), with cen held: the CPU's chain
+    // (tools/patches/jtcores-jt8051-state.patch) and the internal RAM a byte
+    // at a time (ss_ram_q two clocks after the address).
+    output wire        ss_safe,
+    input  wire        ss_sh,
+    input  wire [15:0] ss_di,
+    output wire [15:0] ss_do,
+    input  wire        ss_ram,
+    input  wire        ss_ram_we,
+    input  wire [ 6:0] ss_ram_a,
+    input  wire [ 7:0] ss_ram_d,
+    output wire [ 7:0] ss_ram_q
 );
 
     wire [15:0] core_rom_adr;
@@ -48,9 +61,12 @@ module wrally_mcu (
     assign rom_en   = cen;
 
     jtframe_ram_rst #(.AW(7),.CEN_RD(1)) u_iram (
-        .rst(rst), .clk(clk), .cen(cen),
-        .addr(core_ram_adr), .data(core_ram_d), .we(core_ram_wr), .q(core_ram_q)
+        .rst(rst), .clk(clk), .cen(cen | ss_ram),
+        .addr(ss_ram ? ss_ram_a : core_ram_adr),
+        .data(ss_ram ? ss_ram_d : core_ram_d),
+        .we  (ss_ram ? ss_ram_we : core_ram_wr), .q(core_ram_q)
     );
+    assign ss_ram_q = core_ram_q;
 
     reg [15:0] x_addr_r = 16'd0;
     reg [ 7:0] x_dout_r = 8'd0;
@@ -84,7 +100,8 @@ module wrally_mcu (
         .rom_data(rom_byte), .rom_addr(core_rom_adr),
         .ram_din(core_ram_q), .ram_dout(core_ram_d), .ram_addr(core_ram_adr), .ram_we(core_ram_wr),
         .x_din(xdata_din), .x_dout(core_datax_o), .x_addr(core_adrx),
-        .x_wr(core_wrx), .x_acc(core_memx)
+        .x_wr(core_wrx), .x_acc(core_memx),
+        .ss_sh(ss_sh), .ss_di(ss_di), .ss_do(ss_do), .ss_safe(ss_safe)
     );
 endmodule
 
