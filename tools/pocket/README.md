@@ -19,21 +19,28 @@ You can also give a list of ROM ids separated by commas, e.g. `wrally,wrallyc`.
 The core supports the following ROM ids: `wrally`, `wrallya`, `wrallyb`,
 `wrallyc`, `wrallyd`, `wrallye`, `wrallyac`, `wrallyat` and `wrallyata`.
 
-Each image is exactly 0x500000 bytes (5 MB), laid out the way the core reads
-it from SDRAM, with zeros in the gaps:
+Each image is exactly 0x500000 bytes (5 MB), with zeros in the gaps:
 
 | part | at | size | what |
 |---|---|---|---|
 | maincpu | 0x000000 | 1 MB | the 68000 program, as MAME's region |
 | ds5002 | 0x100000 | 32 KB | the DS5002FP's SRAM image, as MAME's `gaelco_ds5002fp:sram` |
+| mark | 0x108000 | 2 bytes | `L2`, which tells the core how the graphics are stored |
 | oki | 0x200000 | 1 MB | the M6295's samples, as MAME's region |
-| gfx | 0x300000 | 2 MB | MAME's graphics region rewritten as 64-bit lines, one a 16-pixel tile row |
+| gfx | 0x300000 | 2 MB | the four graphics EPROMs interleaved, a byte of each in turn |
 
-The graphics are rearranged so that one SDRAM read is a whole tile row, for
-the tilemaps and the sprites alike; the top of `build_rom.py` gives the exact
-layout. The mask ROM sets (`wrallyb`, `wrallyat`, `wrallyata`) load their
-graphics and samples from other chips, but the bytes are the same, so every
-set's gfx and oki parts are identical.
+As the file loads, the core rearranges the graphics so that one SDRAM read is
+a whole tile row, for the tilemaps and the sprites alike; the top of
+`build_rom.py` gives the exact layout. Images made for 1.0.0 and 1.0.1 were
+rearranged by the script instead and have no mark; the core still loads them.
+Images made now need 1.1.0 or later.
+
+Each game's `.mra`, beside its instance JSON, is a recipe for the same image,
+for updaters that build it from the MAME zips themselves.
+
+The mask ROM sets (`wrallyb`, `wrallyat`, `wrallyata`) load their graphics and
+samples from other chips, but the bytes are the same, so every set's gfx and
+oki parts are identical.
 
 The script finds each chip by its CRC32 and size, and will look through every
 zip in the folder (the game's own zip and its parent's first), so merged, split
@@ -43,8 +50,9 @@ Each chip's SHA1 is checked against MAME's before anything is written.
 `verify_rom.py` runs MAME with `tools/mame_wrally_regions.lua`, which saves
 MAME's own copy of each region to `build/mame/regions/<rom id>/`, then compares
 them with the image byte for byte (`--no-mame` reuses regions already saved).
-The graphics are turned back from fetch lines into MAME's layout first, and
-1,024 tiles are also decoded both ways and compared pixel for pixel.
+It compares what the core's SDRAM holds once the image is loaded, so it checks
+images from before 1.1.0 too. The graphics are turned back into MAME's layout
+first, and 1,024 tiles are also decoded both ways and compared pixel for pixel.
 
 For simulation, `--regions` writes one file per MAME region instead:
 
@@ -62,7 +70,8 @@ Assets/wrally/common/<rom id>.rom        e.g. Assets/wrally/common/wrally.rom
 ```
 
 Each game's instance JSON points at that file. The Pocket loads it at bridge
-address 0, and byte *n* of the file ends up at SDRAM byte *n*.
+address 0, and byte *n* of the file ends up at SDRAM byte *n*, apart from the
+graphics.
 
 `tools/pocket/deploy.sh` copies the core, its JSONs and every set's image
 found in `build/pocket/` onto the card and checks each copy; `--status` says whether
@@ -123,6 +132,37 @@ built with `SDR=real` the Pocket's own SDRAM controller times it instead.
 top of `sim/wrally/tb_wrally.cpp` lists every option: the bus trace, the
 sound, a log of the 68000's video writes, memory dumps and scene mode
 (below).
+
+### The loader
+
+```sh
+sim/loader/build.sh                    # build/obj_loader/tb_loader
+build/obj_loader/tb_loader build/pocket/wrally.rom old/wrally.rom
+```
+
+`tb_loader` puts a whole `.rom` through the core's loader and SDRAM controller
+as the Pocket sends it, then reads all 5 MB back and compares them with an
+image made for 1.0.x, which holds exactly what SDRAM should. It also checks the
+sum of the ROM that a save state carries, which must come out the same from
+either image. It takes as many pairs as you like, loaded one after the other.
+
+### Save states
+
+```sh
+PIX=jlrh OBJ=build/obj_ss sim/wrally/build.sh
+tools/pocket/state_test.sh set wrally        # save in the attract and the race, load every file
+tools/pocket/state_test.sh pocket wrally 620 # through the Pocket's side: menu, Sleep, files cut short
+tools/pocket/state_test.sh refuse wrally wrallyb
+tools/pocket/state_test.sh still wrally      # the picture held while a save is read out
+```
+
+`state_test.sh` plays the race's inputs (`build/sim/race.txt`, above) once
+without saving and once saving as it goes, loads every file into a fresh
+board, and compares each run's pictures, samples and 68000 accesses with the
+run that never saved, frame by frame (`state_compare.py`). Files from another
+set, or made with another ROM, must be refused and leave the game as it was. The
+pictures shown while a save is read out, at the Pocket's own pace, must all be
+one still.
 
 ### Tracing the bus from power-on
 

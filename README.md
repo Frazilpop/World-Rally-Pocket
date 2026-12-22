@@ -41,6 +41,8 @@ or you can use a tool like Pocket Updater.
    
    So this will write `build/pocket/wrally.rom` and `build/pocket/wrallyc.rom`. The script finds the right chips in whatever zips you have, merged or split, and checks them against MAME's checksums.
 
+Please note that game files made for an earlier version of the core still work, but ones made using the current script require version 1.1.0 or later.
+
 [`tools/pocket/README.md`](tools/pocket/README.md) includes more info on this.
 
 ### Copy to the Analogue Pocket
@@ -70,10 +72,19 @@ options:
 - **Reset Game**
 - **Diagnostic overlay** – probably best to ignore this
 
+## Memories and Sleep
+
+The core supports **Memories** (save states) and **Sleep**. Save a Memory from
+the Pocket's menu or with a quick save, and load it to carry on from that
+exact moment.
+
+A Memory belongs to the version of the game it was saved in. Loading one from
+another version is refused.
+
 ## Technical details
 
 - The core recreates Gaelco's World Rally board – the 68000, the DS5002FP security processor, the video and the OKI M6295 sound chip – in hardware logic, built on [jlrh's World Rally MiSTer core](https://github.com/jlrh/gaelco-fpga) with a Pocket shell.
-- It's been checked against MAME in simulation: over 34 million moves of the game's main processor through a race, identical but for where five interrupts land; the picture pixel for pixel in 198 scenes from all four rallies, by day and by night; and the sound chip's voices value for value over the race and 24,000 frames of attract.
+- It's been checked against MAME in simulation: over 34 million moves of the game's main processor through a race, identical but for where five interrupts land; the picture pixel for pixel in 198 scenes from all four rallies, by day and by night; and the sound chip's voices value for value over the race and 24,000 frames of attract. Every version was also saved and loaded there, in the attract and in a race, and played on exactly as if it had never stopped.
 - To build it yourself: `tools/bootstrap.sh`, then `sh pocket/build.sh` (Quartus Prime Lite 21.1 in Docker, about ten minutes; Go is needed too, and the repository must sit under your home folder). The finished SD card layout can be found in `pocket/dist/`.
 
 ## Credits and licence

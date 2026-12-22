@@ -18,13 +18,16 @@ These land in `third_party/`, pinned in `deps.lock`, and are never committed.
 
 ### fx68k – GPL-3.0-only
 `deps.lock` pins `jtfpga/fx68k`, which is ijor's code repackaged for jtframe –
-`hdl/fx68k.sv` is identical apart from line endings. Synthesis takes `hdl/`;
-the simulation takes `hdl/verilator/`, with the nanocode struct flattened,
-which Verilator needs. The bootstrap symlinks `microrom.mem` and
-`nanorom.mem` into the repo root, where fx68k loads them from.
+`hdl/fx68k.sv` is identical apart from line endings. One local patch,
+`tools/patches/fx68k-state.patch`, is applied by the bootstrap: ports for save
+states, which stop the 68000 at an instruction boundary and read and load its
+registers. Synthesis and simulation both take the patched `hdl/`; the
+simulation compiles a copy with the nanocode struct packed, which Verilator
+needs. The bootstrap symlinks `microrom.mem` and `nanorom.mem` into the repo
+root, where fx68k loads them from.
 
 ### jt6295 – GPL-3.0-or-later
-Two local patches in `tools/patches/`, applied by the bootstrap in turn
+Three local patches in `tools/patches/`, applied by the bootstrap in turn
 (`pocket/build.sh` refuses to start without them):
 
 - `jt6295-end-byte.patch` – a phrase plays both nibbles of its last byte, as
@@ -32,6 +35,8 @@ Two local patches in `tools/patches/`, applied by the bootstrap in turn
 - `jt6295-start-on-end-byte.patch` – a voice starts only once the whole of
   its end address has been read from the phrase header, so a slow ROM can't
   cut a phrase short.
+- `jt6295-state.patch` – a scan chain through the chip's state, and its sample
+  counters read and loaded, for save states.
 
 The or-later clause is in each `hdl/` file header, and the header counts,
 not `LICENSE` – re-read it after every `bootstrap.sh --update`.
@@ -41,7 +46,9 @@ Only `modules/jt8051/`, JTFRAME's `hdl/ram/` and its Go source are checked
 out. jt8051 runs as the DS5002FP, in a wrapper of this core's
 (`rtl/mcu/wrally_mcu.v`). `tools/gen_jt8051.sh` builds JTFRAME's `ucode`
 tool (it needs Go) and writes jt8051's microcode into `build/gen/`; nothing
-it makes is committed.
+it makes is committed. One local patch, applied by the bootstrap:
+`tools/patches/jtcores-jt8051-state.patch`, a scan chain through the CPU's
+registers, timers and serial port, for save states.
 
 ### analogue-pocket-utils – MIT
 © 2022 Adam Gastineau. Keep the notice.
