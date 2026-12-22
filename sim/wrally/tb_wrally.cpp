@@ -102,6 +102,9 @@
 // since the last. A loaded run starts them again at its let-go, numbered on
 // from the state's (FILE.frame, written beside it); so does one that saves,
 // with --from-letgo, to be set beside it clock for clock.
+// A run that saves writes held.txt beside them, the pictures left out: a line a
+// picture shown while the board stood still for a save, "<frame> <its CRC>".
+// The screen has them for as long as a save takes, so they must be one still.
 // The header's sum of the ROM is worked out here and put in the board's place
 // for it: only the ds5002 slot goes through the snoop.
 // --audio writes the board's sound (jt6295's sum times 16, MAME's level) at
@@ -588,7 +591,7 @@ int main(int argc, char** argv) {
     int vframe = 0, pic_n = 0, stop_frame = -1;
     uint32_t pic_snd = 0, smp_crc = 0, bus_crc = 0;
     long bus_n = 0, smp_n = 0;
-    FILE *fpics = nullptr, *fboard = nullptr;
+    FILE *fpics = nullptr, *fboard = nullptr, *fheld = nullptr;
     auto open_crcs = [&]() {
         if (fpics) fclose(fpics);
         if (fboard) fclose(fboard);
@@ -995,6 +998,10 @@ int main(int argc, char** argv) {
             if (hb && !prev_hb && !vb) { y++; x = 0; }
             if (vb && !prev_vb) {
                 vframe++;
+                if (fpics && t->ss_frozen && !t->ss_loading && !save_path.empty()) {
+                    if (!fheld) fheld = fopen((outdir + "/held.txt").c_str(), "w");
+                    fprintf(fheld, "%d %08x\n", frame, crc_add(0, img.data(), img.size()));
+                }
                 if (!t->ss_frozen && !pic_paused) {
                     if (fpics) fprintf(fpics, "%d %08x %08x\n", pic_n, crc_add(0, img.data(), img.size()), pic_snd);
                     pic_n++; pic_snd = 0;
@@ -1019,6 +1026,7 @@ int main(int argc, char** argv) {
 
     if (fpics) fclose(fpics);
     if (fboard) fclose(fboard);
+    if (fheld) fclose(fheld);
     if (saves) { fclose(saves); fprintf(stderr, "state: %d saves\n", save_no); }
     if (br) fprintf(stderr, "bridge: %ld clocks black for a load, %ld of the failed load's reset\n", black_clks, abort_clks);
     if (trace) fclose(trace);

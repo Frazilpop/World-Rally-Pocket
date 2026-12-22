@@ -21,6 +21,9 @@
 #       same file as the board's own window gives, a save and a load with the Pocket's menu
 #       open, a wake, the bridge at its fastest, and files cut short or never
 #       followed by Savestate Load, after which the game starts again.
+#   tools/pocket/state_test.sh still <set> [frame ...]
+#       The pictures shown while a save is read out at the Pocket's own pace
+#       (64 KB at 159 KB/s): one still, for each frame saved at.
 #
 # INPUTS= the input plan (build/sim/race.txt), OUT= where the runs go
 # (build/sim/states), BIN= the harness, JOBS= runs at a time (2).
@@ -117,6 +120,16 @@ sys.exit(k is None)
 P
         ok $? "($k) its 68000's accesses a frame a power-on's from there"
     done ;;
-*)  sed -n '4,30p' "$0"; exit 2 ;;
+still)
+    s=$1; shift; [ $# -gt 0 ] || set -- 264 613 1450
+    for f in "$@"; do
+        slot; d=$OUT/still/$s-$f; rm -rf "$d"
+        run "$d" "$s" 100000 --state-save "$f" "$d.sta" --after 3 --pocket --pocket-period 1870 &
+    done; wait
+    for f in "$@"; do
+        d=$OUT/still/$s-$f; n=$(wc -l < "$d/held.txt" | tr -d ' '); u=$(cut -d' ' -f2 "$d/held.txt" | sort -u | wc -l | tr -d ' ')
+        [ "$n" -ge 20 ] && [ "$u" = 1 ]; ok $? "$s at $f: $n pictures shown while the state was read, $u different"
+    done ;;
+*)  sed -n '4,33p' "$0"; exit 2 ;;
 esac
 echo; [ $fails = 0 ] && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }
